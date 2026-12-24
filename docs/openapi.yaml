@@ -5,7 +5,7 @@ info:
   description: |
     Plaid-style Open Banking Connector. Unified accounts, transactions,
     and balances API across 5 mock institutions with OAuth 2.0 linking,
-    AES-256 token storage, webhooks, and sandbox mode.
+    AES-256-GCM token storage, webhooks, and sandbox mode.
   version: "0.1.0"
   contact:
     name: Abrar Ahmed
@@ -13,14 +13,17 @@ info:
 servers:
   - url: http://localhost:4000/v1
     description: Local development
-  - url: https://api.bridgex.io/v1
-    description: Production
 
 security:
   - BasicAuth: []
 
 components:
   securitySchemes:
+    adminKey:
+      type: apiKey
+      in: header
+      name: X-Admin-Key
+      description: ADMIN_API_KEY or a named admin key. Required for all /admin routes.
     BasicAuth:
       type: http
       scheme: basic
@@ -144,7 +147,11 @@ paths:
                 client_id: { type: string }
                 client_secret: { type: string }
                 institution_id: { type: string, example: chase }
-                redirect_uri: { type: string, format: uri }
+                redirect_uri:
+                  type: string
+                  format: uri
+                  nullable: true
+                  description: Must exactly match a URI registered for the app.
       responses:
         "201":
           description: Link session created
@@ -153,6 +160,8 @@ paths:
               schema: { $ref: "#/components/schemas/LinkSession" }
         "400": { description: Bad request }
         "401": { description: Invalid credentials }
+        "429": { description: Rate limit exceeded }
+        "501": { description: Live adapter not configured for the institution }
 
   /link/status:
     post:
@@ -180,7 +189,7 @@ paths:
                   status:
                     {
                       type: string,
-                      enum: [pending, completed, failed, expired],
+                      enum: [pending, processing, completed, failed, expired],
                     }
                   institution_id: { type: string }
 
@@ -196,6 +205,44 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: Revoked successfully }
+
+  /link/authorize:
+    get:
+      summary: Browser entry point for a pending link session
+      tags: [Link]
+      security: []
+      parameters:
+        - in: query
+          name: state
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Link already complete }
+        "302":
+          { description: Redirect to the institution or the app redirect_uri }
+        "400": { description: Invalid or expired session }
+
+  /link/callback:
+    get:
+      summary: OAuth callback from the institution
+      tags: [Link]
+      security: []
+      parameters:
+        - in: query
+          name: state
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: code
+          schema: { type: string }
+        - in: query
+          name: error
+          schema: { type: string }
+      responses:
+        "200": { description: Result page }
+        "302": { description: "Redirect to redirect_uri with state and status" }
+        "400": { description: Invalid, expired or already used session }
+        "502": { description: The institution rejected the authorization }
 
   /accounts:
     get:
@@ -328,7 +375,7 @@ paths:
                   webhook_secret:
                     {
                       type: string,
-                      description: "HMAC secret - store securely",
+                      description: "HMAC secret. Store it securely.",
                     }
     get:
       summary: Get current webhook configuration
@@ -362,7 +409,8 @@ paths:
     get:
       summary: Admin dashboard statistics
       tags: [Admin]
-      security: []
+      security:
+        - adminKey: []
       responses:
         "200": { description: Platform stats }
 
@@ -370,13 +418,15 @@ paths:
     get:
       summary: List all registered apps
       tags: [Admin]
-      security: []
+      security:
+        - adminKey: []
       responses:
         "200": { description: Apps list }
     post:
       summary: Create a new app
       tags: [Admin]
-      security: []
+      security:
+        - adminKey: []
       requestBody:
         required: true
         content:
@@ -387,6 +437,10 @@ paths:
               properties:
                 name: { type: string }
                 sandbox_mode: { type: boolean, default: true }
+                redirect_uris:
+                  type: array
+                  maxItems: 10
+                  items: { type: string, format: uri }
       responses:
         "201": { description: Created app with credentials }
 
@@ -394,7 +448,8 @@ paths:
     get:
       summary: All institution tokens (no decrypted values)
       tags: [Admin]
-      security: []
+      security:
+        - adminKey: []
       responses:
         "200": { description: Token list }
 
@@ -402,6 +457,114 @@ paths:
     get:
       summary: All webhook deliveries
       tags: [Admin]
-      security: []
+      security:
+        - adminKey: []
       responses:
         "200": { description: Delivery logs }
+
+  /admin/audit:
+    get:
+      summary: Audit trail, newest first
+      tags: [Admin]
+      security:
+        - adminKey: []
+      parameters:
+        - in: query
+          name: app_id
+          schema: { type: string, format: uuid }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        "200": { description: Audit entries }
+
+  /admin/apps/{id}:
+    patch:
+      summary: Enable, disable or change redirect URIs
+      tags: [Admin]
+      security:
+        - adminKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                is_active: { type: boolean }
+                redirect_uris: { type: array, items: { type: string } }
+      responses:
+        "200": { description: Updated app }
+        "404": { description: App not found }
+
+  /admin/apps/{id}/rotate-secret:
+    post:
+      summary: Replace the client secret
+      tags: [Admin]
+      security:
+        - adminKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: New client secret }
+        "404": { description: App not found }
+
+  /admin/users:
+    get:
+      summary: List named administrators (root key only)
+      tags: [Admin]
+      security:
+        - adminKey: []
+      responses:
+        "200": { description: Administrators }
+        "403": { description: Root key required }
+    post:
+      summary: Create a named admin key (root key only)
+      tags: [Admin]
+      security:
+        - adminKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+      responses:
+        "201": { description: Administrator and one-time key }
+        "409": { description: Name taken }
+
+  /admin/users/{id}:
+    delete:
+      summary: Revoke a named admin key (root key only)
+      tags: [Admin]
+      security:
+        - adminKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204": { description: Revoked }
+        "404": { description: Not found }
+
+x-webhooks:
+  description: |
+    Each delivery is a JSON POST with eventType, institutionId, appId,
+    timestamp and data, signed in the X-BridgeX-Signature header.
+  events:
+    account.update: An institution was linked.
+    transactions.new: "data.count and up to 100 data.transaction_ids."
+    balance.update: "data.account_ids for the linked institution."
+    token.expired: A link lapsed and could not be refreshed.

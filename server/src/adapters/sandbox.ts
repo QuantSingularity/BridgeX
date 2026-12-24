@@ -1,24 +1,27 @@
 /**
- * BridgeX Sandbox Data Generator
- * Produces realistic mock accounts, balances, and transactions.
- * Seeded deterministically from institutionId + appId for consistency.
+ * Sandbox data generator.
+ *
+ * Output is deterministic per app and institution. Each transaction is derived
+ * from its account and calendar date, so its ID, date and amount stay the same
+ * from one day to the next while the history window rolls forward.
  */
+import crypto from "crypto";
 import { v5 as uuidv5 } from "uuid";
-import {
-  Account,
-  Balance,
-  InstitutionId,
-  Transaction,
-  TransactionLocation,
-} from "../models/types";
+import { Account, Balance, InstitutionId, Transaction } from "../models/types";
 import { INSTITUTIONS } from "./institutions";
 
 const UUID_NS = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+const DAY_MS = 86_400_000;
+const CREDIT_LIMIT = 5000;
+const REFUND_PROBABILITY = 0.12;
 
-function seed(institutionId: string, appId: string, n: number): number {
-  const hash = uuidv5(`${institutionId}:${appId}:${n}`, UUID_NS);
-  return parseInt(hash.replace(/-/g, "").slice(0, 8), 16) / 0xffffffff;
+/** A stable pseudo-random number in [0, 1) for the given labels. */
+function random(...labels: (string | number)[]): number {
+  const digest = crypto.createHash("sha256").update(labels.join(":")).digest();
+  return digest.readUInt32BE(0) / 0x1_0000_0000;
 }
+
+const money = (value: number) => Math.round(value * 100) / 100;
 
 const ACCOUNT_NAMES: Record<InstitutionId, string[]> = {
   chase: ["Chase Total Checking", "Chase Savings", "Chase Freedom Credit Card"],
@@ -36,135 +39,165 @@ const ACCOUNT_NAMES: Record<InstitutionId, string[]> = {
   revolut: ["Revolut Current", "Revolut Savings Vault", "Revolut Premium"],
 };
 
-const MERCHANTS = [
-  "Amazon",
-  "Whole Foods",
-  "Starbucks",
-  "Netflix",
-  "Uber",
-  "Spotify",
-  "Apple",
-  "Shell",
-  "Target",
-  "Walmart",
-  "Delta Airlines",
-  "Airbnb",
-  "DoorDash",
-  "Lyft",
-  "Home Depot",
-  "Costco",
-  "CVS Pharmacy",
-  "AT&T",
+interface Merchant {
+  name: string;
+  category: [string, string];
+  range: [number, number];
+  channel: Transaction["paymentChannel"];
+}
+
+const merchant = (
+  name: string,
+  category: [string, string],
+  range: [number, number],
+  channel: Transaction["paymentChannel"],
+): Merchant => ({ name, category, range, channel });
+
+const DINING: [string, string] = ["Food and Drink", "Restaurants"];
+const GROCERY: [string, string] = ["Groceries", "Supermarkets"];
+const RIDES: [string, string] = ["Transportation", "Ride Share"];
+const STREAMING: [string, string] = ["Entertainment", "Streaming Services"];
+const RETAIL: [string, string] = ["Shopping", "General Merchandise"];
+
+const MERCHANTS: Merchant[] = [
+  merchant("Amazon", ["Shopping", "Online Marketplaces"], [8, 180], "online"),
+  merchant("Whole Foods", GROCERY, [12, 160], "in_store"),
+  merchant("Starbucks", DINING, [3, 18], "in_store"),
+  merchant("Netflix", STREAMING, [10, 23], "online"),
+  merchant("Uber", RIDES, [7, 55], "online"),
+  merchant("Spotify", STREAMING, [10, 18], "online"),
+  merchant("Apple", RETAIL, [1, 250], "online"),
+  merchant("Shell", ["Transportation", "Fuel"], [25, 95], "in_store"),
+  merchant("Target", RETAIL, [10, 140], "in_store"),
+  merchant("Walmart", RETAIL, [8, 150], "in_store"),
+  merchant("Delta Airlines", ["Travel", "Airlines"], [120, 650], "online"),
+  merchant("Airbnb", ["Travel", "Lodging"], [90, 500], "online"),
+  merchant("DoorDash", DINING, [15, 60], "online"),
+  merchant("Lyft", RIDES, [7, 50], "online"),
+  merchant(
+    "Home Depot",
+    ["Shopping", "Home Improvement"],
+    [10, 220],
+    "in_store",
+  ),
+  merchant("Costco", GROCERY, [30, 260], "in_store"),
+  merchant("CVS Pharmacy", ["Healthcare", "Pharmacies"], [5, 70], "in_store"),
+  merchant("AT&T", ["Utilities", "Telephone"], [40, 120], "online"),
 ];
 
-const CATEGORIES = [
-  ["Food and Drink", "Restaurants"],
-  ["Travel", "Airlines"],
-  ["Shopping", "Online Marketplaces"],
-  ["Transportation", "Ride Share"],
-  ["Entertainment", "Streaming Services"],
-  ["Utilities", "Telephone"],
-  ["Healthcare", "Pharmacies"],
-  ["Groceries", "Supermarkets"],
-];
+const ACCOUNT_TYPES: Account["type"][] = ["checking", "savings", "credit"];
 
 export function generateAccounts(
   institutionId: InstitutionId,
   appId: string,
 ): Account[] {
   const institution = INSTITUTIONS[institutionId];
-  const names = ACCOUNT_NAMES[institutionId];
-  const types: Account["type"][] = ["checking", "savings", "credit"];
+  const currency = institution.country === "GB" ? "GBP" : "USD";
 
-  return names.map((name, i) => ({
-    id: uuidv5(`${institutionId}:${appId}:account:${i}`, UUID_NS),
-    institutionId,
-    institutionName: institution.name,
-    name,
-    officialName: name + " Account",
-    type: types[i] ?? "checking",
-    subtype: null,
-    currency:
-      institutionId === "barclays" || institutionId === "revolut"
-        ? "GBP"
-        : "USD",
-    mask: String(1000 + Math.floor(seed(institutionId, appId, i) * 9000)).slice(
-      -4,
-    ),
-    status: "active",
-  }));
+  return ACCOUNT_NAMES[institutionId].map((name, index) => {
+    const id = uuidv5(`${institutionId}:${appId}:account:${index}`, UUID_NS);
+    return {
+      id,
+      institutionId,
+      institutionName: institution.name,
+      name,
+      officialName: `${name} Account`,
+      type: ACCOUNT_TYPES[index] ?? "checking",
+      subtype: null,
+      currency,
+      mask: String(1000 + Math.floor(random(id, "mask") * 9000)),
+      status: "active",
+    };
+  });
 }
 
+/**
+ * Balances follow this month's activity: an opening amount per account, less
+ * what was spent since the first of the month. Savings accounts do not move.
+ */
 export function generateBalances(
   accounts: Account[],
-  appId: string,
+  now = new Date(),
 ): Balance[] {
-  return accounts.map((acc, i) => {
-    const s = seed(acc.institutionId, appId, i + 100);
-    const current = acc.type === "credit" ? -(s * 3000) : 500 + s * 25000;
+  const activity = generateTransactions(accounts, now.getUTCDate(), now);
+
+  return accounts.map((account) => {
+    const roll = random(account.id, "balance");
+    const isCredit = account.type === "credit";
+    const spent =
+      account.type === "savings"
+        ? 0
+        : activity
+            .filter((txn) => txn.accountId === account.id)
+            .reduce((sum, txn) => sum + txn.amount, 0);
+    const current = money(
+      isCredit
+        ? -Math.max(1, 200 + roll * 1800 + spent)
+        : Math.max(0, 5000 + roll * 20000 - spent),
+    );
     return {
-      accountId: acc.id,
-      current: parseFloat(current.toFixed(2)),
-      available:
-        acc.type === "credit"
-          ? parseFloat((5000 + current).toFixed(2))
-          : parseFloat((current * 0.98).toFixed(2)),
-      limit: acc.type === "credit" ? 5000 : null,
-      currency: acc.currency,
+      accountId: account.id,
+      current,
+      available: money(isCredit ? CREDIT_LIMIT + current : current * 0.98),
+      limit: isCredit ? CREDIT_LIMIT : null,
+      currency: account.currency,
       updatedAt: new Date().toISOString(),
     };
   });
 }
 
+function transaction(
+  account: Account,
+  date: string,
+  index: number,
+  pending: boolean,
+): Transaction {
+  const roll = (field: string) => random(account.id, date, index, field);
+  const { name, category, range, channel } =
+    MERCHANTS[Math.floor(roll("merchant") * MERCHANTS.length)];
+  const [min, max] = range;
+  const amount = money(min + roll("amount") * (max - min));
+  const isRefund = roll("refund") < REFUND_PROBABILITY;
+
+  return {
+    id: uuidv5(`${account.id}:txn:${date}:${index}`, UUID_NS),
+    accountId: account.id,
+    institutionId: account.institutionId,
+    amount: isRefund ? -amount : amount,
+    currency: account.currency,
+    description: `${name} ${isRefund ? "Refund" : "Purchase"}`,
+    merchantName: name,
+    category,
+    subcategory: category[1],
+    type: isRefund ? "credit" : "debit",
+    status: pending ? "pending" : "posted",
+    date,
+    authorizedDate: date,
+    location: null,
+    paymentChannel: channel,
+  };
+}
+
+/** Newest first. Each account has zero to two transactions per day. */
 export function generateTransactions(
   accounts: Account[],
-  appId: string,
-  days: number = 90,
+  days = 90,
+  now = new Date(),
 ): Transaction[] {
-  const txns: Transaction[] = [];
-  const now = new Date();
+  const transactions: Transaction[] = [];
 
-  for (const acc of accounts) {
-    // 10-40 transactions per account over the date range
-    const count = 10 + Math.floor(seed(acc.institutionId, appId, 999) * 30);
-
-    for (let i = 0; i < count; i++) {
-      const s = seed(
-        acc.institutionId,
-        appId,
-        i * 1000 + accounts.indexOf(acc),
-      );
-      const daysAgo = Math.floor(s * days);
-      const date = new Date(now);
-      date.setDate(date.getDate() - daysAgo);
-      const dateStr = date.toISOString().split("T")[0];
-
-      const merchant = MERCHANTS[Math.floor(s * MERCHANTS.length)];
-      const catPair = CATEGORIES[Math.floor(s * CATEGORIES.length)];
-      const amount = parseFloat(
-        (1 + s * (acc.type === "credit" ? 500 : 200)).toFixed(2),
-      );
-      const isDebit = acc.type === "credit" ? s > 0.15 : s > 0.2;
-
-      txns.push({
-        id: uuidv5(`${acc.id}:txn:${i}`, UUID_NS),
-        accountId: acc.id,
-        institutionId: acc.institutionId,
-        amount: isDebit ? amount : -amount,
-        currency: acc.currency,
-        description: `${merchant} Purchase`,
-        merchantName: merchant,
-        category: catPair,
-        subcategory: catPair[1] ?? null,
-        type: isDebit ? "debit" : "credit",
-        status: daysAgo === 0 ? "pending" : "posted",
-        date: dateStr,
-        authorizedDate: dateStr,
-        location: null,
-        paymentChannel: s > 0.6 ? "online" : "in_store",
-      });
+  for (let daysAgo = 0; daysAgo < days; daysAgo++) {
+    const date = new Date(now.getTime() - daysAgo * DAY_MS)
+      .toISOString()
+      .slice(0, 10);
+    for (const account of accounts) {
+      const roll = random(account.id, date, "count");
+      const count = roll < 0.65 ? 0 : roll < 0.95 ? 1 : 2;
+      for (let index = 0; index < count; index++) {
+        transactions.push(transaction(account, date, index, daysAgo === 0));
+      }
     }
   }
 
-  return txns.sort((a, b) => b.date.localeCompare(a.date));
+  return transactions;
 }

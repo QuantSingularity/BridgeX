@@ -5,7 +5,9 @@
  * ======================
  * npm install bridgex-js
  *
- * Usage (Node.js / browser):
+ * Requires Node.js 18 or later.
+ *
+ * Usage:
  *   const { BridgeXClient } = require('bridgex-js');
  *
  *   const client = new BridgeXClient({
@@ -20,8 +22,6 @@
  *   const balances = await client.balances.list();
  */
 
-const https = require("https");
-const http = require("http");
 const crypto = require("crypto");
 
 class BridgeXError extends Error {
@@ -36,149 +36,140 @@ class BridgeXAuthError extends BridgeXError {}
 class BridgeXNotFoundError extends BridgeXError {}
 class BridgeXRateLimitError extends BridgeXError {}
 
-// ── HTTP helper ───────────────────────────────────────────────────────────────
+// -- HTTP helper ---------------------------------------------------------------
 
-function request(opts, body = null) {
-  return new Promise((resolve, reject) => {
-    const mod = opts.protocol === "https:" ? https : http;
-    const reqBody = body ? JSON.stringify(body) : null;
-    const headers = { ...opts.headers };
-    if (reqBody) {
-      headers["Content-Type"] = "application/json";
-      headers["Content-Length"] = Buffer.byteLength(reqBody);
-    }
+const ERRORS = {
+  401: BridgeXAuthError,
+  404: BridgeXNotFoundError,
+  429: BridgeXRateLimitError,
+};
 
-    const req = mod.request({ ...opts, headers }, (res) => {
-      let data = "";
-      res.on("data", (chunk) => {
-        data += chunk;
-      });
-      res.on("end", () => {
-        try {
-          const parsed = data ? JSON.parse(data) : {};
-          if (res.statusCode === 401)
-            throw new BridgeXAuthError(parsed.error || data, 401);
-          if (res.statusCode === 404)
-            throw new BridgeXNotFoundError(parsed.error || data, 404);
-          if (res.statusCode === 429)
-            throw new BridgeXRateLimitError("Rate limit exceeded", 429);
-          if (res.statusCode >= 400)
-            throw new BridgeXError(parsed.error || data, res.statusCode);
-          resolve(parsed);
-        } catch (e) {
-          reject(e);
-        }
-      });
-    });
-    req.on("error", reject);
-    if (reqBody) req.write(reqBody);
-    req.end();
-  });
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
-// ── Sub-clients ───────────────────────────────────────────────────────────────
+function createTransport({ baseUrl, headers, timeout }) {
+  const base = baseUrl.replace(/\/+$/, "");
+
+  return async function request(method, path, body) {
+    let response;
+    let text;
+    try {
+      response = await fetch(`${base}${path}`, {
+        method,
+        headers: body
+          ? { ...headers, "Content-Type": "application/json" }
+          : headers,
+        body: body ? JSON.stringify(body) : undefined,
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeout),
+      });
+      text = await response.text();
+    } catch (error) {
+      throw new BridgeXError(
+        error.name === "TimeoutError" ? "Request timed out" : error.message,
+      );
+    }
+
+    const data = text ? parseJson(text) : {};
+    if (!response.ok) {
+      const ErrorType = ERRORS[response.status] || BridgeXError;
+      throw new ErrorType(data?.error || text, response.status);
+    }
+    if (data === null) {
+      throw new BridgeXError("Invalid response", response.status);
+    }
+    return data;
+  };
+}
+
+/** Builds a query string, leaving out unset values. */
+function query(params) {
+  const search = new URLSearchParams(
+    Object.entries(params).filter(([, value]) => value != null),
+  ).toString();
+  return search ? `?${search}` : "";
+}
+
+const id = encodeURIComponent;
+
+// -- Sub-clients ---------------------------------------------------------------
 
 class InstitutionsClient {
-  constructor(opts) {
-    this._opts = opts;
+  constructor(request) {
+    this._request = request;
   }
 
   async list() {
-    const r = await request({
-      ...this._opts,
-      path: "/v1/institutions",
-      method: "GET",
-    });
-    return r.institutions;
+    return (await this._request("GET", "/v1/institutions")).institutions;
   }
 
   async get(institutionId) {
-    return request({
-      ...this._opts,
-      path: `/v1/institutions/${institutionId}`,
-      method: "GET",
-    });
+    return this._request("GET", `/v1/institutions/${id(institutionId)}`);
   }
 }
 
 class LinkClient {
-  constructor(opts, clientId, clientSecret) {
-    this._opts = opts;
-    this._clientId = clientId;
-    this._clientSecret = clientSecret;
+  constructor(request, clientId, clientSecret) {
+    this._request = request;
+    this._credentials = { client_id: clientId, client_secret: clientSecret };
   }
 
   async create(institutionId, redirectUri = null) {
-    return request(
-      { ...this._opts, path: "/v1/link/create", method: "POST" },
-      {
-        client_id: this._clientId,
-        client_secret: this._clientSecret,
-        institution_id: institutionId,
-        redirect_uri: redirectUri,
-      },
-    );
+    return this._request("POST", "/v1/link/create", {
+      ...this._credentials,
+      institution_id: institutionId,
+      redirect_uri: redirectUri,
+    });
   }
 
   async status(state) {
-    return request(
-      { ...this._opts, path: "/v1/link/status", method: "POST" },
-      { state },
-    );
+    return this._request("POST", "/v1/link/status", { state });
   }
 
   async revoke(institutionId) {
-    return request(
-      { ...this._opts, path: `/v1/link/${institutionId}`, method: "DELETE" },
-      { client_id: this._clientId, client_secret: this._clientSecret },
+    return this._request(
+      "DELETE",
+      `/v1/link/${id(institutionId)}`,
+      this._credentials,
     );
   }
 }
 
 class AccountsClient {
-  constructor(opts) {
-    this._opts = opts;
+  constructor(request) {
+    this._request = request;
   }
 
   async list({ institutionId } = {}) {
-    const qs = institutionId ? `?institution_id=${institutionId}` : "";
-    const r = await request({
-      ...this._opts,
-      path: `/v1/accounts${qs}`,
-      method: "GET",
-    });
-    return r.accounts;
+    const qs = query({ institution_id: institutionId });
+    return (await this._request("GET", `/v1/accounts${qs}`)).accounts;
   }
 
   async get(accountId, institutionId) {
-    const r = await request({
-      ...this._opts,
-      path: `/v1/accounts/${accountId}?institution_id=${institutionId}`,
-      method: "GET",
-    });
-    return r;
+    const qs = query({ institution_id: institutionId });
+    return this._request("GET", `/v1/accounts/${id(accountId)}${qs}`);
   }
 }
 
 class BalancesClient {
-  constructor(opts) {
-    this._opts = opts;
+  constructor(request) {
+    this._request = request;
   }
 
   async list({ institutionId } = {}) {
-    const qs = institutionId ? `?institution_id=${institutionId}` : "";
-    const r = await request({
-      ...this._opts,
-      path: `/v1/balances${qs}`,
-      method: "GET",
-    });
-    return r.balances;
+    const qs = query({ institution_id: institutionId });
+    return (await this._request("GET", `/v1/balances${qs}`)).balances;
   }
 }
 
 class TransactionsClient {
-  constructor(opts) {
-    this._opts = opts;
+  constructor(request) {
+    this._request = request;
   }
 
   async list({
@@ -189,47 +180,39 @@ class TransactionsClient {
     count = 100,
     offset = 0,
   } = {}) {
-    const params = new URLSearchParams({ count, offset });
-    if (institutionId) params.set("institution_id", institutionId);
-    if (accountId) params.set("account_id", accountId);
-    if (startDate) params.set("start_date", startDate);
-    if (endDate) params.set("end_date", endDate);
-
-    return request({
-      ...this._opts,
-      path: `/v1/transactions?${params}`,
-      method: "GET",
+    const qs = query({
+      count,
+      offset,
+      institution_id: institutionId,
+      account_id: accountId,
+      start_date: startDate,
+      end_date: endDate,
     });
+    return this._request("GET", `/v1/transactions${qs}`);
   }
 }
 
 class WebhooksClient {
-  constructor(opts) {
-    this._opts = opts;
+  constructor(request) {
+    this._request = request;
   }
 
   async register(url) {
-    return request(
-      { ...this._opts, path: "/v1/webhooks", method: "POST" },
-      { url },
-    );
+    return this._request("POST", "/v1/webhooks", { url });
   }
 
   async get() {
-    return request({ ...this._opts, path: "/v1/webhooks", method: "GET" });
+    return this._request("GET", "/v1/webhooks");
   }
 
   async delete() {
-    return request({ ...this._opts, path: "/v1/webhooks", method: "DELETE" });
+    return this._request("DELETE", "/v1/webhooks");
   }
 
   async deliveries(limit = 50) {
-    const r = await request({
-      ...this._opts,
-      path: `/v1/webhooks/deliveries?limit=${limit}`,
-      method: "GET",
-    });
-    return r.deliveries;
+    const qs = query({ limit });
+    return (await this._request("GET", `/v1/webhooks/deliveries${qs}`))
+      .deliveries;
   }
 
   static verifySignature(secret, rawBody, signatureHeader) {
@@ -247,7 +230,7 @@ class WebhooksClient {
   }
 }
 
-// ── Main client ───────────────────────────────────────────────────────────────
+// -- Main client ---------------------------------------------------------------
 
 class BridgeXClient {
   /**
@@ -263,34 +246,28 @@ class BridgeXClient {
     baseUrl = "http://localhost:4000",
     timeout = 30000,
   }) {
-    const url = new URL(baseUrl);
-    const authStr = Buffer.from(`${clientId}:${clientSecret}`).toString(
-      "base64",
-    );
-
-    const baseOpts = {
-      hostname: url.hostname,
-      port: url.port || (url.protocol === "https:" ? 443 : 80),
-      protocol: url.protocol,
+    const auth = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+    const request = createTransport({
+      baseUrl,
+      timeout,
       headers: {
-        Authorization: `Basic ${authStr}`,
+        Authorization: `Basic ${auth}`,
         Accept: "application/json",
         "User-Agent": "bridgex-js/0.1.0",
       },
-      timeout,
-    };
+    });
 
-    this.institutions = new InstitutionsClient(baseOpts);
-    this.link = new LinkClient(baseOpts, clientId, clientSecret);
-    this.accounts = new AccountsClient(baseOpts);
-    this.balances = new BalancesClient(baseOpts);
-    this.transactions = new TransactionsClient(baseOpts);
-    this.webhooks = new WebhooksClient(baseOpts);
-    this._baseOpts = baseOpts;
+    this.institutions = new InstitutionsClient(request);
+    this.link = new LinkClient(request, clientId, clientSecret);
+    this.accounts = new AccountsClient(request);
+    this.balances = new BalancesClient(request);
+    this.transactions = new TransactionsClient(request);
+    this.webhooks = new WebhooksClient(request);
+    this._request = request;
   }
 
   async health() {
-    return request({ ...this._baseOpts, path: "/health", method: "GET" });
+    return this._request("GET", "/health");
   }
 }
 

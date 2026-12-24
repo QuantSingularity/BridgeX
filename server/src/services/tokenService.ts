@@ -29,6 +29,7 @@ export async function storeToken(params: {
           token_expires_at        = EXCLUDED.token_expires_at,
           scopes                  = EXCLUDED.scopes,
           status                  = 'active',
+          refresh_after           = NULL,
           last_refreshed_at       = NOW(),
           updated_at              = NOW()
     RETURNING *
@@ -54,6 +55,7 @@ export async function storeToken(params: {
 export async function getDecryptedToken(
   appId: string,
   institutionId: InstitutionId,
+  { markUsed = true } = {},
 ): Promise<{ accessToken: string; refreshToken: string | null } | null> {
   const row = await queryOne<{
     id: string;
@@ -64,17 +66,19 @@ export async function getDecryptedToken(
     SELECT id, encrypted_access_token, encrypted_refresh_token
     FROM institution_tokens
     WHERE app_id = $1 AND institution_id = $2 AND status = 'active'
+      AND (token_expires_at IS NULL OR token_expires_at > NOW())
   `,
     [appId, institutionId],
   );
 
   if (!row) return null;
 
-  // Update last_used_at
-  await query(
-    `UPDATE institution_tokens SET last_used_at = NOW() WHERE id = $1`,
-    [row.id],
-  );
+  if (markUsed) {
+    await query(
+      `UPDATE institution_tokens SET last_used_at = NOW() WHERE id = $1`,
+      [row.id],
+    );
+  }
 
   return {
     accessToken: decrypt(row.encrypted_access_token),
@@ -110,6 +114,19 @@ export async function listTokensForApp(appId: string): Promise<TokenSummary[]> {
   `,
     [appId],
   );
+}
+
+export async function listActiveInstitutions(
+  appId: string,
+): Promise<InstitutionId[]> {
+  const rows = await query<{ institution_id: InstitutionId }>(
+    `SELECT institution_id FROM institution_tokens
+     WHERE app_id = $1 AND status = 'active'
+       AND (token_expires_at IS NULL OR token_expires_at > NOW())
+     ORDER BY institution_id`,
+    [appId],
+  );
+  return rows.map((row) => row.institution_id);
 }
 
 export async function revokeToken(
@@ -150,10 +167,8 @@ export async function checkTokenHealth(appId: string): Promise<
 }
 
 /**
- * Sweep tokens whose expiry has passed: flip them from 'active' to 'expired'
- * and emit a `token.expired` webhook so connected apps can re-link. This is run
- * on a cron and exercises the token.expired event type that was previously
- * declared but never emitted.
+ * Marks lapsed tokens as expired and queues a `token.expired` webhook for each,
+ * so connected apps can prompt the user to link again.
  */
 export async function sweepExpiredTokens(): Promise<number> {
   const expired = await query<{
@@ -167,6 +182,7 @@ export async function sweepExpiredTokens(): Promise<number> {
      WHERE status = 'active'
        AND token_expires_at IS NOT NULL
        AND token_expires_at <= NOW()
+       AND (refresh_after IS NULL OR refresh_after <= NOW())
      RETURNING id, app_id, institution_id, institution_name`,
   );
 

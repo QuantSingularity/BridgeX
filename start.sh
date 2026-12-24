@@ -12,11 +12,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# Ensure a .env exists (all defaults work out of the box).
-if [ ! -f .env ]; then
-  cp .env.example .env
-  echo "Created .env from .env.example"
-fi
+# Creates .env with generated secrets on first run.
+./scripts/setup-env.sh
 
 case "${1:-up}" in
   --down)
@@ -28,6 +25,11 @@ case "${1:-up}" in
   --local)
     echo "Starting BridgeX locally (no Docker)..."
     echo "Make sure Postgres and Redis are running and match DATABASE_URL / REDIS_URL in .env."
+    # Only these are read from .env: its database and Redis hosts are
+    # the Docker service names.
+    while IFS= read -r setting; do
+      export "${setting?}"
+    done < <(grep -E '^(ENCRYPTION_KEY|ADMIN_API_KEY|CORS_ORIGINS)=' .env)
     (
       cd server
       npm install

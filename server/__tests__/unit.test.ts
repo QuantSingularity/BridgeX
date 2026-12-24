@@ -11,17 +11,17 @@ import {
 } from "../src/adapters/sandbox";
 import { listInstitutions, getInstitution } from "../src/adapters/institutions";
 
-// ── Crypto ────────────────────────────────────────────────────────────────────
+// -- Crypto --------------------------------------------------------------------
 
-describe("AES-256 encryption", () => {
+describe("AES-256-GCM encryption", () => {
   const plaintext = "access_chase_abcdef123456789";
 
-  test("encrypt produces ciphertext in IV:data format", () => {
-    const ct = encrypt(plaintext);
-    expect(ct).toContain(":");
-    const parts = ct.split(":");
-    expect(parts).toHaveLength(2);
-    expect(parts[0]).toHaveLength(32); // 16 bytes = 32 hex chars
+  test("encrypt produces versioned IV, tag and data", () => {
+    const [version, iv, tag, data] = encrypt(plaintext).split(":");
+    expect(version).toBe("v2");
+    expect(iv).toHaveLength(24);
+    expect(tag).toHaveLength(32);
+    expect(data).toHaveLength(plaintext.length * 2);
   });
 
   test("decrypt recovers original plaintext", () => {
@@ -57,7 +57,7 @@ describe("AES-256 encryption", () => {
   });
 });
 
-// ── Institution registry ──────────────────────────────────────────────────────
+// -- Institution registry ------------------------------------------------------
 
 describe("Institution registry", () => {
   test("listInstitutions returns exactly 5 institutions", () => {
@@ -82,7 +82,7 @@ describe("Institution registry", () => {
   });
 
   test("getInstitution returns null for unknown id", () => {
-    expect(getInstitution("unknown_bank" as any)).toBeNull();
+    expect(getInstitution("unknown_bank" as never)).toBeNull();
   });
 
   test("US institutions use USD currency in accounts", () => {
@@ -100,7 +100,7 @@ describe("Institution registry", () => {
   });
 });
 
-// ── Sandbox data generator ────────────────────────────────────────────────────
+// -- Sandbox data generator ----------------------------------------------------
 
 describe("Sandbox data generator", () => {
   const appId = "test-app-id";
@@ -147,13 +147,13 @@ describe("Sandbox data generator", () => {
 
   test("generateBalances matches account count", () => {
     const accounts = generateAccounts("wells_fargo", appId);
-    const balances = generateBalances(accounts, appId);
+    const balances = generateBalances(accounts);
     expect(balances).toHaveLength(accounts.length);
   });
 
   test("balances have correct structure", () => {
     const accounts = generateAccounts("chase", appId);
-    const balances = generateBalances(accounts, appId);
+    const balances = generateBalances(accounts);
     for (const bal of balances) {
       expect(bal.accountId).toBeTruthy();
       expect(typeof bal.current).toBe("number");
@@ -166,7 +166,7 @@ describe("Sandbox data generator", () => {
     const accounts = generateAccounts("chase", appId);
     const credit = accounts.find((a) => a.type === "credit");
     if (credit) {
-      const balances = generateBalances(accounts, appId);
+      const balances = generateBalances(accounts);
       const cb = balances.find((b) => b.accountId === credit.id);
       expect(cb?.current).toBeLessThan(0);
     }
@@ -174,7 +174,7 @@ describe("Sandbox data generator", () => {
 
   test("generateTransactions returns transactions sorted by date desc", () => {
     const accounts = generateAccounts("chase", appId);
-    const txns = generateTransactions(accounts, appId, 30);
+    const txns = generateTransactions(accounts);
     expect(txns.length).toBeGreaterThan(0);
     for (let i = 1; i < txns.length; i++) {
       expect(txns[i].date <= txns[i - 1].date).toBe(true);
@@ -183,7 +183,7 @@ describe("Sandbox data generator", () => {
 
   test("transactions have required normalized fields", () => {
     const accounts = generateAccounts("revolut", appId);
-    const txns = generateTransactions(accounts, appId, 30);
+    const txns = generateTransactions(accounts);
     for (const txn of txns.slice(0, 10)) {
       expect(txn.id).toBeTruthy();
       expect(txn.accountId).toBeTruthy();
@@ -197,14 +197,14 @@ describe("Sandbox data generator", () => {
 
   test("transactions debit amounts are positive", () => {
     const accounts = generateAccounts("chase", appId);
-    const txns = generateTransactions(accounts, appId, 30);
+    const txns = generateTransactions(accounts);
     const debits = txns.filter((t) => t.type === "debit");
     expect(debits.every((t) => t.amount > 0)).toBe(true);
   });
 
   test("transactions credit amounts are negative", () => {
     const accounts = generateAccounts("chase", appId);
-    const txns = generateTransactions(accounts, appId, 30);
+    const txns = generateTransactions(accounts);
     const credits = txns.filter((t) => t.type === "credit");
     expect(credits.every((t) => t.amount < 0)).toBe(true);
   });

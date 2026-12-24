@@ -20,6 +20,7 @@ export default function Apps() {
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState("");
   const [sandbox, setSandbox] = useState(true);
+  const [redirects, setRedirects] = useState("");
   const [created, setCreated] = useState(null);
   const [saving, setSaving] = useState(false);
 
@@ -43,14 +44,16 @@ export default function Apps() {
       const r = await admin.createApp({
         name: name.trim(),
         sandbox_mode: sandbox,
+        redirect_uris: redirects.split(/[\s,]+/).filter(Boolean),
       });
       setCreated(r.data);
       setName("");
+      setRedirects("");
       load();
     } catch (e) {
-      setError(
-        "Failed to create app: " + (e.response?.data?.error || e.message),
-      );
+      const data = e.response?.data;
+      const reason = data?.details?.[0]?.message || data?.error || e.message;
+      setError("Failed to create app: " + reason);
     } finally {
       setSaving(false);
     }
@@ -124,6 +127,12 @@ export default function Apps() {
             placeholder="My Fintech App"
             value={name}
             onChange={(e) => setName(e.target.value)}
+          />
+          <Input
+            label="Redirect URIs (optional, comma separated)"
+            placeholder="https://myapp.com/linked"
+            value={redirects}
+            onChange={(e) => setRedirects(e.target.value)}
           />
           <div
             style={{
