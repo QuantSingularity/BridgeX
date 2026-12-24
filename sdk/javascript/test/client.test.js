@@ -14,6 +14,7 @@ const {
 const seen = [];
 let respond;
 let server;
+let options;
 let client;
 
 before(async () => {
@@ -26,13 +27,14 @@ before(async () => {
     });
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
-  client = new BridgeXClient({
+  options = {
     clientId: "id",
     clientSecret: "secret",
     // A path prefix, as used behind a gateway.
     baseUrl: `http://127.0.0.1:${server.address().port}/gateway/`,
-    timeout: 200,
-  });
+  };
+  // Generous, so a slow CI runner cannot time out an ordinary request.
+  client = new BridgeXClient({ ...options, timeout: 10_000 });
 });
 
 after(() => {
@@ -77,7 +79,8 @@ test("reports a non-JSON error body as a BridgeXError", async () => {
 
 test("gives up after the timeout", async () => {
   respond = () => {};
-  await assert.rejects(client.accounts.list(), (error) => {
+  const impatient = new BridgeXClient({ ...options, timeout: 200 });
+  await assert.rejects(impatient.accounts.list(), (error) => {
     assert.ok(error instanceof BridgeXError);
     return error.message === "Request timed out";
   });

@@ -20,6 +20,7 @@ import { findAppByCredentials } from "../services/appService";
 import { recordAudit } from "../services/auditService";
 import { callbackUrl, completeLink } from "../services/linkService";
 import { revokeToken } from "../services/tokenService";
+import { linkRateLimit } from "../middleware/rateLimit";
 import { InstitutionId } from "../models/types";
 import { renderPage } from "../utils/html";
 import {
@@ -34,6 +35,7 @@ import {
 const SESSION_TTL_MS = 10 * 60 * 1000;
 
 export const linkRouter = Router();
+linkRouter.use(linkRateLimit);
 
 function resultUrl(
   redirectUri: string,

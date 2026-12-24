@@ -263,6 +263,7 @@ Redis is unreachable, each instance enforces the limits from its own memory.
 | ------------------------- | ---------------- | ------------------------------ |
 | Per client (data routes)  | 100              | `RATE_LIMIT_MAX_REQUESTS`      |
 | Per IP (all `/v1` routes) | 300              | `RATE_LIMIT_MAX_PER_IP`        |
+| Per IP (`/link` routes)   | 60               | `RATE_LIMIT_MAX_LINK_PER_IP`   |
 | Failed credentials per IP | 20               | `RATE_LIMIT_MAX_AUTH_FAILURES` |
 
 Behind a reverse proxy, set `TRUST_PROXY` to the number of proxies.

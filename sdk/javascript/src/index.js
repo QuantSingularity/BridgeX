@@ -53,7 +53,10 @@ function parseJson(text) {
 }
 
 function createTransport({ baseUrl, headers, timeout }) {
-  const base = baseUrl.replace(/\/+$/, "");
+  // A loop rather than a regex, which backtracks badly on long runs of "/".
+  let end = baseUrl.length;
+  while (end > 0 && baseUrl[end - 1] === "/") end--;
+  const base = baseUrl.slice(0, end);
 
   return async function request(method, path, body) {
     let response;

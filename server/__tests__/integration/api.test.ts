@@ -165,3 +165,13 @@ test("audit log can be filtered by the seeded app ID", async () => {
     .set(ADMIN)
     .expect(200);
 });
+
+test("the link flow has its own tighter limit", async () => {
+  const statuses: number[] = [];
+  for (let i = 0; i < 61; i++) {
+    const res = await request(app).post("/v1/link/status").send({});
+    statuses.push(res.status);
+  }
+  expect(statuses.slice(0, 60).every((s) => s === 400)).toBe(true);
+  expect(statuses.at(-1)).toBe(429);
+});

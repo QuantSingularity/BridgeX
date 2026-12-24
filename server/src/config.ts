@@ -57,6 +57,7 @@ export const config = {
     windowMs: intEnv("RATE_LIMIT_WINDOW_MS", 60_000, 1000),
     maxRequests: intEnv("RATE_LIMIT_MAX_REQUESTS", 100, 1),
     maxRequestsPerIp: intEnv("RATE_LIMIT_MAX_PER_IP", 300, 1),
+    maxLinkRequestsPerIp: intEnv("RATE_LIMIT_MAX_LINK_PER_IP", 60, 1),
     maxAuthFailures: intEnv("RATE_LIMIT_MAX_AUTH_FAILURES", 20, 1),
   },
 

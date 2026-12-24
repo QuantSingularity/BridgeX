@@ -60,12 +60,11 @@ export function hashSecret(secret: string): string {
   return crypto.createHash("sha256").update(secret, "utf8").digest("hex");
 }
 
-/** Constant-time string comparison that does not leak length. */
+/** Constant-time comparison. Only the length of the inputs can be inferred. */
 export function safeEqual(a: string, b: string): boolean {
-  return crypto.timingSafeEqual(
-    Buffer.from(hashSecret(a), "hex"),
-    Buffer.from(hashSecret(b), "hex"),
-  );
+  const left = Buffer.from(a, "utf8");
+  const right = Buffer.from(b, "utf8");
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
 }
 
 export function hmacSign(secret: string, payload: string): string {

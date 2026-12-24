@@ -3,6 +3,7 @@
  * instance keeps its own counters in memory until it returns.
  */
 import { Request, RequestHandler } from "express";
+import { ipKeyGenerator, rateLimit, Store } from "express-rate-limit";
 import { config } from "../config";
 import { redis } from "../redis";
 import { logger } from "../utils/logger";
@@ -63,29 +64,51 @@ const tooMany = {
   retryAfter: Math.ceil(windowMs / 1000),
 };
 
-function limiter(
-  scope: string,
-  max: number,
-  keyOf: (req: Request) => string,
-): RequestHandler {
-  return async (req, res, next) => {
-    const count = await increment(`bridgex:rl:${scope}:${keyOf(req)}`);
-    res.setHeader("X-RateLimit-Limit", max);
-    res.setHeader("X-RateLimit-Remaining", Math.max(0, max - count));
-    if (count > max) {
-      res.status(429).json(tooMany);
-      return;
-    }
-    next();
+/** Keeps express-rate-limit counters in Redis, or in memory during an outage. */
+function counterStore(scope: string): Store {
+  const prefix = `bridgex:rl:${scope}:`;
+  return {
+    localKeys: false,
+    async increment(key) {
+      return {
+        totalHits: await increment(prefix + key),
+        resetTime: undefined,
+      };
+    },
+    async decrement() {
+      // Not used: every request counts.
+    },
+    async resetKey(key) {
+      local.delete(prefix + key);
+      await redis.del(prefix + key).catch(degraded);
+    },
   };
 }
 
-const ipOf = (req: Request) => req.ip ?? "unknown";
+function limiter(
+  scope: string,
+  max: number,
+  keyOf?: (req: Request) => string,
+): RequestHandler {
+  return rateLimit({
+    windowMs,
+    limit: max,
+    store: counterStore(scope),
+    keyGenerator: keyOf,
+    message: tooMany,
+    standardHeaders: false,
+    legacyHeaders: true,
+  });
+}
 
-export const ipRateLimit = limiter(
-  "ip",
-  config.rateLimit.maxRequestsPerIp,
-  ipOf,
+const ipOf = (req: Request) => ipKeyGenerator(req.ip ?? "unknown");
+
+export const ipRateLimit = limiter("ip", config.rateLimit.maxRequestsPerIp);
+
+/** A tighter ceiling for the link flow, which takes unauthenticated calls. */
+export const linkRateLimit = limiter(
+  "link",
+  config.rateLimit.maxLinkRequestsPerIp,
 );
 
 export const clientRateLimit = limiter(
