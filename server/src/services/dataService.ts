@@ -1,108 +1,124 @@
 /**
- * BridgeX Data Service
- *
- * Unified data access layer. In sandbox mode it returns deterministic mock
- * data from adapters/sandbox.ts. In live mode it decrypts the stored access
- * token and delegates to a registered LiveInstitutionAdapter; if none is
- * registered for the institution it raises a clear, honest error instead of
- * silently returning sandbox data dressed up as live.
+ * Unified data access. Both modes require an active link: sandbox apps are
+ * served mock data, live apps go through the registered adapter.
  */
-import { Account, Balance, InstitutionId, Transaction } from "../models/types";
+import { getLiveAdapter } from "../adapters/liveAdapter";
 import {
   generateAccounts,
   generateBalances,
   generateTransactions,
 } from "../adapters/sandbox";
-import { getLiveAdapter } from "../adapters/liveAdapter";
-import { getDecryptedToken } from "./tokenService";
-import { config } from "../config";
+import { HttpError } from "../errors";
+import { Account, Balance, InstitutionId, Transaction } from "../models/types";
+import { getDecryptedToken, listActiveInstitutions } from "./tokenService";
 
-export async function getAccounts(
-  appId: string,
+export interface DataContext {
+  appId: string;
+  sandbox: boolean;
+  /** Set by scheduled jobs, so their reads do not count as app usage. */
+  background?: boolean;
+}
+
+export interface TransactionFilters {
+  accountId?: string;
+  startDate?: string;
+  endDate?: string;
+  count: number;
+  offset: number;
+}
+
+async function requireToken(
+  { appId, background }: DataContext,
   institutionId: InstitutionId,
-  sandbox: boolean = config.sandboxMode,
+): Promise<string> {
+  const token = await getDecryptedToken(appId, institutionId, {
+    markUsed: !background,
+  });
+  if (!token) {
+    throw new HttpError(404, `No active link for ${institutionId}`);
+  }
+  return token.accessToken;
+}
+
+async function accountsFor(
+  context: DataContext,
+  institutionId: InstitutionId,
+): Promise<{ accessToken: string; accounts: Account[] }> {
+  const { appId, sandbox } = context;
+  const accessToken = await requireToken(context, institutionId);
+  const accounts = sandbox
+    ? generateAccounts(institutionId, appId)
+    : await getLiveAdapter(institutionId).getAccounts(accessToken);
+  return { accessToken, accounts };
+}
+
+/** Runs a query for one institution, or for every linked one. */
+async function acrossInstitutions<T>(
+  appId: string,
+  institutionId: InstitutionId | undefined,
+  query: (id: InstitutionId) => Promise<T[]>,
+): Promise<T[]> {
+  const ids = institutionId
+    ? [institutionId]
+    : await listActiveInstitutions(appId);
+  return (await Promise.all(ids.map(query))).flat();
+}
+
+export function getAccounts(
+  context: DataContext,
+  institutionId?: InstitutionId,
 ): Promise<Account[]> {
-  if (sandbox) {
-    return generateAccounts(institutionId, appId);
-  }
-
-  const tokens = await getDecryptedToken(appId, institutionId);
-  if (!tokens) {
-    throw new Error(`No active token for institution ${institutionId}`);
-  }
-  return getLiveAdapter(institutionId).getAccounts(tokens.accessToken);
+  return acrossInstitutions(context.appId, institutionId, async (id) => {
+    return (await accountsFor(context, id)).accounts;
+  });
 }
 
-export async function getBalances(
-  appId: string,
-  institutionId: InstitutionId,
-  sandbox: boolean = config.sandboxMode,
+export function getBalances(
+  context: DataContext,
+  institutionId?: InstitutionId,
 ): Promise<Balance[]> {
-  const accounts = await getAccounts(appId, institutionId, sandbox);
-  if (sandbox) {
-    return generateBalances(accounts, appId);
-  }
-
-  const tokens = await getDecryptedToken(appId, institutionId);
-  if (!tokens) {
-    throw new Error(`No active token for institution ${institutionId}`);
-  }
-  return getLiveAdapter(institutionId).getBalances(
-    tokens.accessToken,
-    accounts,
-  );
+  return acrossInstitutions(context.appId, institutionId, async (id) => {
+    const { accessToken, accounts } = await accountsFor(context, id);
+    return context.sandbox
+      ? generateBalances(accounts)
+      : getLiveAdapter(id).getBalances(accessToken, accounts);
+  });
 }
 
+/** Filters and paginates over the combined, date-sorted result set. */
 export async function getTransactions(
-  appId: string,
-  institutionId: InstitutionId,
-  options: {
-    startDate?: string;
-    endDate?: string;
-    accountId?: string;
-    count?: number;
-    offset?: number;
-    sandbox?: boolean;
-  } = {},
+  context: DataContext,
+  institutionId: InstitutionId | undefined,
+  filters: TransactionFilters,
 ): Promise<{ transactions: Transaction[]; total: number }> {
-  const sandbox = options.sandbox ?? config.sandboxMode;
-  const accounts = await getAccounts(appId, institutionId, sandbox);
+  const { accountId, startDate, endDate, count, offset } = filters;
 
-  let allTxns: Transaction[];
-  if (sandbox) {
-    allTxns = generateTransactions(accounts, appId, 90);
-  } else {
-    const tokens = await getDecryptedToken(appId, institutionId);
-    if (!tokens) {
-      throw new Error(`No active token for institution ${institutionId}`);
-    }
-    allTxns = await getLiveAdapter(institutionId).getTransactions(
-      tokens.accessToken,
-      accounts,
-      {
-        startDate: options.startDate,
-        endDate: options.endDate,
-        accountId: options.accountId,
-      },
-    );
-  }
+  const all = await acrossInstitutions(
+    context.appId,
+    institutionId,
+    async (id) => {
+      const { accessToken, accounts } = await accountsFor(context, id);
+      return context.sandbox
+        ? generateTransactions(accounts)
+        : getLiveAdapter(id).getTransactions(accessToken, accounts, {
+            accountId,
+            startDate,
+            endDate,
+          });
+    },
+  );
 
-  let filtered = allTxns;
+  const matching = all
+    .filter(
+      (txn) =>
+        (!accountId || txn.accountId === accountId) &&
+        (!startDate || txn.date >= startDate) &&
+        (!endDate || txn.date <= endDate),
+    )
+    .sort((a, b) => b.date.localeCompare(a.date) || a.id.localeCompare(b.id));
 
-  if (options.accountId) {
-    filtered = filtered.filter((t) => t.accountId === options.accountId);
-  }
-  if (options.startDate) {
-    filtered = filtered.filter((t) => t.date >= options.startDate!);
-  }
-  if (options.endDate) {
-    filtered = filtered.filter((t) => t.date <= options.endDate!);
-  }
-
-  const total = filtered.length;
-  const offset = options.offset ?? 0;
-  const count = options.count ?? 100;
-  const paginated = filtered.slice(offset, offset + count);
-
-  return { transactions: paginated, total };
+  return {
+    transactions: matching.slice(offset, offset + count),
+    total: matching.length,
+  };
 }

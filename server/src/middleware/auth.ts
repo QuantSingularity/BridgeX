@@ -1,72 +1,70 @@
-/**
- * BridgeX Authentication Middleware
- * Validates client_id + client_secret via Basic Auth or Authorization header.
- */
-import { Request, Response, NextFunction } from "express";
+import { Request } from "express";
+import { config } from "../config";
 import { queryOne } from "../db";
-import { logger } from "../utils/logger";
+import { handle, HttpError } from "../errors";
+import { findAppByCredentials } from "../services/appService";
+import { hashSecret, safeEqual } from "../utils/crypto";
 
 export interface AuthedRequest extends Request {
   app_id?: string;
   client_id?: string;
   sandbox?: boolean;
+  /** Administrator name, or "root" for ADMIN_API_KEY. */
+  actor?: string;
 }
 
-interface AppRow {
-  id: string;
-  client_id: string;
-  sandbox_mode: boolean;
-  is_active: boolean;
-}
-
-export async function authenticate(
-  req: AuthedRequest,
-  res: Response,
-  next: NextFunction,
-): Promise<void> {
-  try {
-    let clientId: string | null = null;
-    let clientSecret: string | null = null;
-
-    // Support Basic Auth header
-    const authHeader = req.headers.authorization;
-    if (authHeader?.startsWith("Basic ")) {
-      const decoded = Buffer.from(authHeader.slice(6), "base64").toString(
-        "utf8",
-      );
-      const [id, secret] = decoded.split(":");
-      clientId = id;
-      clientSecret = secret;
+/** Reads credentials from Basic auth or the X-Client-Id and X-Client-Secret headers. */
+function readCredentials(req: Request): [string, string] | null {
+  const header = req.get("authorization");
+  if (header?.startsWith("Basic ")) {
+    const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
+    const separator = decoded.indexOf(":");
+    if (separator > 0) {
+      return [decoded.slice(0, separator), decoded.slice(separator + 1)];
     }
-
-    // Support x-client-id + x-client-secret headers
-    if (!clientId) {
-      clientId = req.headers["x-client-id"] as string;
-      clientSecret = req.headers["x-client-secret"] as string;
-    }
-
-    if (!clientId || !clientSecret) {
-      res.status(401).json({ error: "Missing credentials" });
-      return;
-    }
-
-    const app = await queryOne<AppRow>(
-      `SELECT id, client_id, sandbox_mode, is_active
-       FROM apps WHERE client_id = $1 AND client_secret = $2`,
-      [clientId, clientSecret],
-    );
-
-    if (!app || !app.is_active) {
-      res.status(401).json({ error: "Invalid credentials" });
-      return;
-    }
-
-    req.app_id = app.id;
-    req.client_id = app.client_id;
-    req.sandbox = app.sandbox_mode;
-    next();
-  } catch (err) {
-    logger.error("Auth middleware error", { error: (err as Error).message });
-    res.status(500).json({ error: "Authentication error" });
   }
+  const id = req.get("x-client-id");
+  const secret = req.get("x-client-secret");
+  return id && secret ? [id, secret] : null;
 }
+
+export const authenticate = handle<AuthedRequest>(async (req, _res, next) => {
+  const credentials = readCredentials(req);
+  if (!credentials) throw new HttpError(401, "Missing credentials");
+
+  const app = await findAppByCredentials(...credentials);
+  if (!app) throw new HttpError(401, "Invalid credentials");
+
+  req.app_id = app.id;
+  req.client_id = app.client_id;
+  req.sandbox = app.sandbox_mode;
+  next();
+});
+
+async function adminName(key: string): Promise<string | null> {
+  if (safeEqual(key, config.admin.apiKey)) return "root";
+  const user = await queryOne<{ name: string }>(
+    `SELECT name FROM admin_users WHERE key_hash = $1 AND is_active`,
+    [hashSecret(key)],
+  );
+  return user?.name ?? null;
+}
+
+export const requireAdmin = handle<AuthedRequest>(async (req, _res, next) => {
+  if (!config.admin.apiKey) {
+    throw new HttpError(503, "Admin API is disabled: set ADMIN_API_KEY");
+  }
+  const provided = req.get("x-admin-key");
+  const actor = provided ? await adminName(provided) : null;
+  if (!actor) throw new HttpError(401, "Invalid admin key");
+  req.actor = actor;
+  next();
+});
+
+/** Managing administrators takes the root key. */
+export const requireRoot = handle<AuthedRequest>(async (req, _res, next) => {
+  if (req.actor !== "root") {
+    throw new HttpError(403, "Only the root admin key can do this");
+  }
+  next();
+});

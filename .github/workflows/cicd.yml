@@ -1,58 +1,311 @@
-name: CI
+name: CI/CD
 
 on:
   push:
     branches: [main, develop]
+    tags: ["v*"]
   pull_request:
     branches: [main, develop]
+  schedule:
+    # Weekly, so new advisories surface without a code change.
+    - cron: "17 4 * * 1"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  # ============================================================
-  # Code Quality Checks (Python & Prettier)
-  # ============================================================
-  code_quality:
-    name: Code Quality Checks
-    runs-on: ubuntu-latest
-
+  quality:
+    name: Formatting and static checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
-
-      - name: Install Python formatters
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install tools
+        run: pip install autoflake==2.3.1 black==25.11.0 actionlint-py==1.7.7.23
+      - name: Python formatting
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install autoflake black==25.11.0
-
-      - name: Check Python Code Quality
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "=== Running autoflake check ==="
           autoflake --remove-all-unused-imports --remove-unused-variables --recursive --check .
-          echo "=== Running black check ==="
-          black . --check
+          black --check .
+      - name: Prettier
+        run: npx --yes prettier@3.9.1 --check "**/*.{js,jsx,mjs,ts,tsx,json,html,css,md,yml,yaml}"
+      - name: Workflow lint
+        run: actionlint
+      - name: Shell script lint
+        run: shellcheck start.sh scripts/*.sh
 
-      - name: Set up Node.js 20
-        uses: actions/setup-node@v4
+  server:
+    name: Server lint, build and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: bridgex
+          POSTGRES_PASSWORD: bridgex_secret
+          POSTGRES_DB: bridgex
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bridgex"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: localhost
+      PGUSER: bridgex
+      PGPASSWORD: bridgex_secret
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: "20"
-
-      - name: Install Global Formatters
-        run: npm install -g prettier@3.9.1 prettier-plugin-solidity
-
-      - name: Run Global Prettier Check
-        shell: bash
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - name: Load database schema
         run: |
-          set -euo pipefail
-          NODE_GLOBAL=$(npm root -g)
-          echo "=== Running Prettier check ==="
-          prettier --plugin="$NODE_GLOBAL/prettier-plugin-solidity/dist/index.js" \
-            --check "**/*.{js,jsx,ts,tsx,json,html,css,md,yml,yaml}"
+          for file in init seed; do
+            psql -v ON_ERROR_STOP=1 -d bridgex -f "../infra/postgres/$file.sql"
+          done
+      - name: Unit and integration tests with coverage
+        run: npm run test:coverage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: server-coverage
+          path: server/coverage
+          retention-days: 7
+
+  database:
+    name: Database upgrade path
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: bridgex
+          POSTGRES_PASSWORD: bridgex_secret
+          POSTGRES_DB: bridgex
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bridgex"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: localhost
+      PGUSER: bridgex
+      PGPASSWORD: bridgex_secret
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/check-migrations.sh
+
+  frontend:
+    name: Dashboard test and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  sdk-javascript:
+    name: JavaScript SDK (Node ${{ matrix.node }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [18, 22, 24]
+    defaults:
+      run:
+        working-directory: sdk/javascript
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm test
+
+  sdk-python:
+    name: Python SDK (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.12", "3.14"]
+    defaults:
+      run:
+        working-directory: sdk/python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install .
+      - run: python -m unittest discover -s tests
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Server packages
+        working-directory: server
+        run: npm audit --audit-level=moderate
+      - name: Dashboard packages
+        working-directory: frontend
+        run: npm audit --audit-level=moderate
+      - name: Python SDK packages
+        run: |
+          python -m venv /tmp/sdk
+          /tmp/sdk/bin/pip install --upgrade pip
+          /tmp/sdk/bin/pip install ./sdk/python
+          pip install pip-audit==2.9.0
+          pip-audit --path /tmp/sdk/lib/python3.12/site-packages
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, python]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: ${{ matrix.language }}
+          queries: security-extended
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: /language:${{ matrix.language }}
+
+  docker:
+    name: Docker stack smoke test and image scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [server, frontend]
+    env:
+      COMPOSE_PROJECT_NAME: bridgex
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create .env with fresh secrets
+        run: ./scripts/setup-env.sh
+      - name: Build and start the stack
+        run: docker compose up -d --build --wait --wait-timeout 180
+      - name: Smoke test
+        run: ./scripts/smoke-test.sh
+      - name: Container logs
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Scan the server image
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: bridgex-server
+          fail-build: true
+          severity-cutoff: critical
+          only-fixed: true
+          output-format: table
+      - name: Scan the frontend image
+        if: success() || failure()
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: bridgex-frontend
+          fail-build: true
+          severity-cutoff: critical
+          only-fixed: true
+          output-format: table
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
+
+  ci-success:
+    name: CI success
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # Make this the one required status check in branch protection.
+    if: always()
+    needs:
+      [
+        quality,
+        server,
+        database,
+        frontend,
+        sdk-javascript,
+        sdk-python,
+        audit,
+        codeql,
+        docker,
+      ]
+    steps:
+      - name: Fail if any job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

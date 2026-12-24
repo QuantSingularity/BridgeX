@@ -1,84 +1,79 @@
-import express from "express";
-import cors from "cors";
-import helmet from "helmet";
-import morgan from "morgan";
-import cron from "node-cron";
-
+import { app } from "./app";
 import { config } from "./config";
-import { logger } from "./utils/logger";
-import { checkDbConnection } from "./db";
-import { deliverPendingWebhooks } from "./services/webhookService";
+import { pool } from "./db";
+import { connectRedis, redis } from "./redis";
+import { refreshExpiringTokens } from "./services/refreshService";
+import { syncLinkedInstitutions } from "./services/syncService";
 import { sweepExpiredTokens } from "./services/tokenService";
-import routes from "./routes/index";
+import { deliverPendingWebhooks } from "./services/webhookService";
+import { logger } from "./utils/logger";
 
-const app = express();
+const running = new Set<Promise<void>>();
 
-// Security + logging
-app.use(helmet());
-app.use(cors({ origin: config.cors.origins, credentials: true }));
-app.use(
-  morgan("combined", { stream: { write: (msg) => logger.info(msg.trim()) } }),
-);
-app.use(express.json({ limit: "1mb" }));
-app.use(express.urlencoded({ extended: true }));
+/**
+ * Runs a job now and then on an interval, skipping a tick while the last run
+ * is still going.
+ */
+function schedule(
+  name: string,
+  intervalMs: number,
+  job: () => Promise<unknown>,
+): NodeJS.Timeout {
+  let busy = false;
+  const tick = () => {
+    if (busy) return;
+    busy = true;
+    const run: Promise<void> = job()
+      .then(() => undefined)
+      .catch((error: Error) => {
+        logger.error(`${name} failed`, { error: error.message });
+      })
+      .finally(() => {
+        busy = false;
+        running.delete(run);
+      });
+    running.add(run);
+  };
+  tick();
+  return setInterval(tick, intervalMs);
+}
 
-// Routes
-app.use("/v1", routes);
-
-// Health (no auth)
-app.get("/health", async (_req, res) => {
-  const dbOk = await checkDbConnection();
-  res.status(dbOk ? 200 : 503).json({
-    status: dbOk ? "ok" : "degraded",
-    service: "bridgex",
-    version: "0.1.0",
-    sandbox: config.sandboxMode,
-    timestamp: new Date().toISOString(),
-  });
-});
-
-// 404 catch-all
-app.use((_req, res) => {
-  res.status(404).json({ error: "Not found" });
-});
-
-// Global error handler
-app.use(
-  (
-    err: Error,
-    _req: express.Request,
-    res: express.Response,
-    _next: express.NextFunction,
-  ) => {
-    logger.error("Unhandled error", { error: err.message, stack: err.stack });
-    res.status(500).json({ error: "Internal server error" });
-  },
+connectRedis().catch((error: Error) =>
+  logger.error("Redis connection failed", { error: error.message }),
 );
 
-// Webhook delivery cron - every 30 seconds
-cron.schedule("*/30 * * * * *", async () => {
-  try {
-    await deliverPendingWebhooks();
-  } catch (err: any) {
-    logger.error("Webhook cron error", { error: err.message });
-  }
-});
-
-// Token expiry sweep - every minute. Flips expired tokens and emits
-// token.expired webhooks so connected apps can prompt a re-link.
-cron.schedule("0 * * * * *", async () => {
-  try {
+const timers = [
+  schedule("Webhook delivery", 30_000, deliverPendingWebhooks),
+  schedule("Data sync", 30_000, syncLinkedInstitutions),
+  // Refresh first, so only tokens that could not be renewed are expired.
+  schedule("Token maintenance", 60_000, async () => {
+    await refreshExpiringTokens();
     await sweepExpiredTokens();
-  } catch (err: any) {
-    logger.error("Token sweep cron error", { error: err.message });
-  }
-});
+  }),
+];
 
-app.listen(config.port, () => {
+const server = app.listen(config.port, () => {
   logger.info(`BridgeX server started on :${config.port}`, {
     env: config.nodeEnv,
     sandbox: config.sandboxMode,
   });
 });
 
-export default app;
+let stopping = false;
+
+/** Finishes in-flight requests and jobs before closing connections. */
+async function shutdown(signal: string): Promise<void> {
+  if (stopping) return;
+  stopping = true;
+  logger.info(`${signal} received, shutting down`);
+  timers.forEach(clearInterval);
+  setTimeout(() => process.exit(1), 15_000).unref();
+
+  await new Promise((done) => server.close(done));
+  await Promise.all(running);
+  await Promise.allSettled([pool.end(), redis.quit()]);
+  process.exit(0);
+}
+
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));

@@ -1,15 +1,23 @@
-import { Router, Request, Response } from "express";
-import { v4 as uuidv4 } from "uuid";
+import { randomBytes } from "crypto";
+import { Router } from "express";
 import { query } from "../db";
-import { generateSecret } from "../utils/crypto";
-import { recordAudit, listAudit } from "../services/auditService";
+import { handle, HttpError } from "../errors";
+import type { AuthedRequest } from "../middleware/auth";
+import { listAudit, recordAudit } from "../services/auditService";
+import { generateSecret, hashSecret } from "../utils/crypto";
+import {
+  adminListQuery,
+  createAppBody,
+  idParam,
+  updateAppBody,
+} from "../validation";
 
 export const adminRouter = Router();
 
 // GET /admin/stats - dashboard summary
 adminRouter.get(
   "/stats",
-  async (_req: Request, res: Response): Promise<void> => {
+  handle(async (_req, res) => {
     const [counts] = await query<{
       total_apps: string;
       active_tokens: string;
@@ -19,7 +27,7 @@ adminRouter.get(
     SELECT
       (SELECT COUNT(*) FROM apps WHERE is_active=true)             AS total_apps,
       (SELECT COUNT(*) FROM institution_tokens WHERE status='active') AS active_tokens,
-      (SELECT COUNT(*) FROM webhook_deliveries WHERE status IN ('pending','retrying')) AS pending_webhooks,
+      (SELECT COUNT(*) FROM webhook_deliveries WHERE status IN ('pending','retrying','delivering')) AS pending_webhooks,
       (SELECT COUNT(*) FROM webhook_deliveries)                    AS total_deliveries
   `);
 
@@ -40,16 +48,16 @@ adminRouter.get(
       recent_deliveries: recentDeliveries,
       generated_at: new Date().toISOString(),
     });
-  },
+  }),
 );
 
 // GET /admin/apps - list all apps
 adminRouter.get(
   "/apps",
-  async (_req: Request, res: Response): Promise<void> => {
+  handle(async (_req, res) => {
     const apps = await query(`
     SELECT a.id, a.name, a.client_id, a.sandbox_mode, a.is_active,
-           a.webhook_url, a.created_at,
+           a.webhook_url, a.redirect_uris, a.created_at,
            COUNT(DISTINCT it.id) AS linked_institutions,
            COUNT(DISTINCT wd.id) AS total_webhook_deliveries
     FROM apps a
@@ -59,59 +67,117 @@ adminRouter.get(
     ORDER BY a.created_at DESC
   `);
     res.json({ apps, count: apps.length });
-  },
+  }),
 );
 
 // POST /admin/apps - create a new app
 adminRouter.post(
   "/apps",
-  async (req: Request, res: Response): Promise<void> => {
-    const { name, sandbox_mode = true } = req.body;
-    if (!name) {
-      res.status(400).json({ error: "name is required" });
-      return;
-    }
-
-    const clientId = `bx_${uuidv4().replace(/-/g, "").slice(0, 16)}`;
+  handle<AuthedRequest>(async (req, res) => {
+    const body = createAppBody.parse(req.body);
+    const clientId = `bx_${randomBytes(8).toString("hex")}`;
     const clientSecret = generateSecret(24);
 
-    const [app] = await query<{ id: string; name: string; client_id: string }>(
-      `INSERT INTO apps (name, client_id, client_secret, sandbox_mode)
-     VALUES ($1,$2,$3,$4) RETURNING id, name, client_id, sandbox_mode, created_at`,
-      [name, clientId, clientSecret, sandbox_mode],
+    const [app] = await query<{ id: string }>(
+      `INSERT INTO apps
+         (name, client_id, client_secret_hash, sandbox_mode, redirect_uris)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, name, client_id, sandbox_mode, redirect_uris, created_at`,
+      [
+        body.name,
+        clientId,
+        hashSecret(clientSecret),
+        body.sandbox_mode,
+        body.redirect_uris,
+      ],
     );
 
     await recordAudit({
       appId: app.id,
+      actor: req.actor,
       action: "app.created",
       resource: app.id,
       ipAddress: req.ip,
-      details: { name, sandbox_mode },
+      details: { name: body.name, sandbox_mode: body.sandbox_mode },
     });
 
     res.status(201).json({
       ...app,
       client_secret: clientSecret,
-      note: "Store client_secret securely - it will not be shown again.",
+      note: "Store client_secret securely. It will not be shown again.",
     });
-  },
+  }),
+);
+
+// PATCH /admin/apps/:id - enable, disable or change redirect URIs
+adminRouter.patch(
+  "/apps/:id",
+  handle<AuthedRequest>(async (req, res) => {
+    const { id } = idParam.parse(req.params);
+    const body = updateAppBody.parse(req.body);
+
+    const [app] = await query(
+      `UPDATE apps
+       SET is_active = COALESCE($1, is_active),
+           redirect_uris = COALESCE($2, redirect_uris),
+           updated_at = NOW()
+       WHERE id = $3
+       RETURNING id, name, client_id, is_active, redirect_uris`,
+      [body.is_active ?? null, body.redirect_uris ?? null, id],
+    );
+    if (!app) throw new HttpError(404, "App not found");
+
+    await recordAudit({
+      appId: id,
+      actor: req.actor,
+      action: "app.updated",
+      resource: id,
+      ipAddress: req.ip,
+      details: body,
+    });
+    res.json(app);
+  }),
+);
+
+// POST /admin/apps/:id/rotate-secret - the old secret stops working at once
+adminRouter.post(
+  "/apps/:id/rotate-secret",
+  handle<AuthedRequest>(async (req, res) => {
+    const { id } = idParam.parse(req.params);
+    const clientSecret = generateSecret(24);
+
+    const [app] = await query<{ client_id: string }>(
+      `UPDATE apps SET client_secret_hash = $1, updated_at = NOW()
+       WHERE id = $2 RETURNING client_id`,
+      [hashSecret(clientSecret), id],
+    );
+    if (!app) throw new HttpError(404, "App not found");
+
+    await recordAudit({
+      appId: id,
+      actor: req.actor,
+      action: "app.secret_rotated",
+      resource: id,
+      ipAddress: req.ip,
+    });
+    res.json({ client_id: app.client_id, client_secret: clientSecret });
+  }),
 );
 
 // GET /admin/audit - audit trail (most recent first)
 adminRouter.get(
   "/audit",
-  async (req: Request, res: Response): Promise<void> => {
-    const limit = parseInt((req.query.limit as string) || "100", 10);
-    const appId = (req.query.app_id as string) || undefined;
+  handle(async (req, res) => {
+    const { limit, app_id: appId } = adminListQuery.parse(req.query);
     const entries = await listAudit({ appId, limit });
     res.json({ audit: entries, count: entries.length });
-  },
+  }),
 );
 
 // GET /admin/tokens - all institution tokens (no decrypted values)
 adminRouter.get(
   "/tokens",
-  async (_req: Request, res: Response): Promise<void> => {
+  handle(async (_req, res) => {
     const tokens = await query(`
     SELECT it.id, it.app_id, a.name AS app_name, it.institution_id,
            it.institution_name, it.status, it.scopes,
@@ -122,17 +188,14 @@ adminRouter.get(
     LIMIT 200
   `);
     res.json({ tokens, count: tokens.length });
-  },
+  }),
 );
 
 // GET /admin/webhooks - all webhook deliveries
 adminRouter.get(
   "/webhooks",
-  async (req: Request, res: Response): Promise<void> => {
-    const limit = Math.min(
-      parseInt((req.query.limit as string) || "100", 10),
-      500,
-    );
+  handle(async (req, res) => {
+    const { limit } = adminListQuery.parse(req.query);
     const rows = await query(
       `
     SELECT wd.id, wd.app_id, a.name AS app_name, wd.event_type,
@@ -145,5 +208,5 @@ adminRouter.get(
       [limit],
     );
     res.json({ deliveries: rows, count: rows.length });
-  },
+  }),
 );

@@ -5,7 +5,7 @@
 help:
 	@echo ""
 	@echo "  BridgeX - Open Banking Connector"
-	@echo "  ─────────────────────────────────────────────────────"
+	@echo "  -----------------------------------------------------"
 	@echo "  make up           Start full stack"
 	@echo "  make down         Stop containers"
 	@echo "  make down-v       Stop + wipe volumes"
@@ -19,7 +19,7 @@ help:
 	@echo ""
 
 up:
-	@cp -n .env.example .env 2>/dev/null || true
+	@./scripts/setup-env.sh
 	docker compose up -d --build
 	@echo ""
 	@echo "  BridgeX is starting..."
@@ -42,7 +42,7 @@ ps:
 	docker compose ps
 
 test:
-	cd server && npm install && npm test
+	cd server && npm ci && npm test
 
 build-%:
 	docker compose up -d --build $*

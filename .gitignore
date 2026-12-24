@@ -1,0 +1,8 @@
+node_modules/
+dist/
+coverage/
+.env
+*.log
+__pycache__/
+*.egg-info/
+.DS_Store

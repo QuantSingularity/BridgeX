@@ -1,18 +1,30 @@
 /**
- * BridgeX Live Adapter Registry
+ * Live adapter registry.
  *
- * Sandbox mode is fully implemented in adapters/sandbox.ts. Real institution
- * integrations (Chase, Wells Fargo, etc.) require per-bank OAuth client
- * credentials and API contracts that cannot be shipped in an open-source repo.
- *
- * Rather than silently return sandbox data while pretending it is live (which
- * is misleading), live institutions resolve through this registry. Register a
- * concrete adapter per institution at boot to enable live mode; until then,
- * live requests fail loudly with a clear, actionable error.
+ * Sandbox data comes from adapters/sandbox.ts. Real institutions need per-bank
+ * OAuth credentials that cannot ship in an open-source repo, so live support is
+ * opt-in: register an adapter at boot. Without one, live apps cannot create or
+ * complete a link.
  */
+import { HttpError } from "../errors";
 import { Account, Balance, InstitutionId, Transaction } from "../models/types";
 
+export interface LinkTokens {
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt?: Date;
+}
+
 export interface LiveInstitutionAdapter {
+  /** URL of the institution's consent screen. */
+  buildAuthorizationUrl(params: { state: string; redirectUri: string }): string;
+  /** Exchanges an authorization code. Must reject invalid codes. */
+  exchangeCode(params: {
+    code: string;
+    redirectUri: string;
+  }): Promise<LinkTokens>;
+  /** Omit if the institution does not issue refresh tokens. */
+  refreshTokens?(refreshToken: string): Promise<LinkTokens>;
   getAccounts(accessToken: string): Promise<Account[]>;
   getBalances(accessToken: string, accounts: Account[]): Promise<Balance[]>;
   getTransactions(
@@ -22,28 +34,25 @@ export interface LiveInstitutionAdapter {
   ): Promise<Transaction[]>;
 }
 
-const REGISTRY: Partial<Record<InstitutionId, LiveInstitutionAdapter>> = {};
+const registry: Partial<Record<InstitutionId, LiveInstitutionAdapter>> = {};
 
 export function registerLiveAdapter(
   institutionId: InstitutionId,
   adapter: LiveInstitutionAdapter,
 ): void {
-  REGISTRY[institutionId] = adapter;
+  registry[institutionId] = adapter;
 }
 
 export function getLiveAdapter(
   institutionId: InstitutionId,
 ): LiveInstitutionAdapter {
-  const adapter = REGISTRY[institutionId];
+  const adapter = registry[institutionId];
   if (!adapter) {
-    throw new Error(
-      `Live data for "${institutionId}" is not configured. ` +
-        `Register a LiveInstitutionAdapter via registerLiveAdapter(), or use a sandbox app.`,
+    throw new HttpError(
+      501,
+      `Live access for "${institutionId}" is not configured. ` +
+        `Register a LiveInstitutionAdapter or use a sandbox app.`,
     );
   }
   return adapter;
-}
-
-export function hasLiveAdapter(institutionId: InstitutionId): boolean {
-  return Boolean(REGISTRY[institutionId]);
 }

@@ -4,7 +4,7 @@
   "description": "BridgeX Open Banking Connector - JavaScript/Node.js SDK",
   "main": "src/index.js",
   "scripts": {
-    "test": "jest"
+    "test": "node --test"
   },
   "keywords": [
     "open-banking",
@@ -12,7 +12,7 @@
     "bridgex"
   ],
   "license": "MIT",
-  "devDependencies": {
-    "jest": "^29.7.0"
+  "engines": {
+    "node": ">=18"
   }
 }

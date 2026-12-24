@@ -1,97 +1,134 @@
 import axios from "axios";
-import { query, queryOne } from "../db";
-import { hmacSign } from "../utils/crypto";
-import { WebhookEvent } from "../models/types";
 import { config } from "../config";
+import { Query, query } from "../db";
+import { WebhookEvent } from "../models/types";
+import { decrypt, hmacSign } from "../utils/crypto";
 import { logger } from "../utils/logger";
+import {
+  assertSafeWebhookUrl,
+  webhookHttpAgent,
+  webhookHttpsAgent,
+} from "../utils/network";
+
+const BATCH_SIZE = 20;
+const { timeoutMs, maxRetries, retryBackoff } = config.webhook;
+
+interface Delivery {
+  id: string;
+  event_type: string;
+  payload: Record<string, unknown>;
+  attempts: number;
+  webhook_url: string;
+  webhook_secret: string | null;
+}
 
 export async function queueWebhookEvent(
   appId: string,
   event: WebhookEvent,
+  run: Query = query,
 ): Promise<void> {
-  await query(
+  await run(
     `INSERT INTO webhook_deliveries (app_id, event_type, payload, status)
      VALUES ($1, $2, $3, 'pending')`,
     [appId, event.eventType, JSON.stringify(event)],
   );
 }
 
-export async function deliverPendingWebhooks(): Promise<void> {
-  const rows = await query<{
-    id: string;
-    app_id: string;
-    event_type: string;
-    payload: Record<string, unknown>;
-    attempts: number;
-  }>(`
-    SELECT wd.id, wd.app_id, wd.event_type, wd.payload, wd.attempts,
-           a.webhook_url, a.webhook_secret
-    FROM webhook_deliveries wd
-    JOIN apps a ON a.id = wd.app_id
-    WHERE wd.status IN ('pending','retrying')
-      AND (wd.next_retry_at IS NULL OR wd.next_retry_at <= NOW())
-      AND a.webhook_url IS NOT NULL
-    ORDER BY wd.created_at ASC
-    LIMIT 50
-  `);
-
-  for (const row of rows as any[]) {
-    await deliver(row);
-  }
+/**
+ * Atomically leases due deliveries so concurrent workers never send the same
+ * one. A lease left behind by a crashed worker expires and is picked up again.
+ */
+function claimDueDeliveries(): Promise<Delivery[]> {
+  return query<Delivery>(
+    `WITH due AS (
+       SELECT wd.id FROM webhook_deliveries wd
+       JOIN apps a ON a.id = wd.app_id
+       WHERE wd.status IN ('pending', 'retrying', 'delivering')
+         AND (wd.next_retry_at IS NULL OR wd.next_retry_at <= NOW())
+         AND a.webhook_url IS NOT NULL
+       ORDER BY wd.created_at
+       LIMIT $1
+       FOR UPDATE OF wd SKIP LOCKED
+     )
+     UPDATE webhook_deliveries wd
+     SET status = 'delivering',
+         next_retry_at = NOW() + $2 * INTERVAL '1 millisecond'
+     FROM due, apps a
+     WHERE wd.id = due.id AND a.id = wd.app_id
+     RETURNING wd.id, wd.event_type, wd.payload, wd.attempts,
+               a.webhook_url, a.webhook_secret`,
+    [BATCH_SIZE, timeoutMs * 3],
+  );
 }
 
-async function deliver(row: any): Promise<void> {
-  const body = JSON.stringify(row.payload);
-  const signature = row.webhook_secret
-    ? `sha256=${hmacSign(row.webhook_secret, body)}`
-    : "";
+async function send(delivery: Delivery): Promise<number> {
+  await assertSafeWebhookUrl(delivery.webhook_url);
+
+  // Sign and send the same bytes so receivers can verify the raw body.
+  const body = JSON.stringify(delivery.payload);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
-    "X-BridgeX-Event": row.event_type,
-    "X-BridgeX-Delivery-Id": row.id,
+    "X-BridgeX-Event": delivery.event_type,
+    "X-BridgeX-Delivery-Id": delivery.id,
   };
-  if (signature) headers["X-BridgeX-Signature"] = signature;
+  if (delivery.webhook_secret) {
+    const secret = decrypt(delivery.webhook_secret);
+    headers["X-BridgeX-Signature"] = `sha256=${hmacSign(secret, body)}`;
+  }
 
+  const response = await axios.post(delivery.webhook_url, body, {
+    headers,
+    signal: AbortSignal.timeout(timeoutMs),
+    maxRedirects: 0,
+    maxContentLength: 64 * 1024,
+    proxy: false,
+    responseType: "text",
+    httpAgent: webhookHttpAgent,
+    httpsAgent: webhookHttpsAgent,
+  });
+  return response.status;
+}
+
+async function deliver(delivery: Delivery): Promise<void> {
+  const attempts = delivery.attempts + 1;
   try {
-    const resp = await axios.post(row.webhook_url, row.payload, {
-      headers,
-      timeout: config.webhook.timeoutMs,
-    });
-
+    const status = await send(delivery);
     await query(
       `UPDATE webhook_deliveries
-       SET status='delivered', attempts=attempts+1, response_code=$1,
-           response_body=$2, delivered_at=NOW()
-       WHERE id=$3`,
-      [resp.status, resp.data?.toString()?.slice(0, 500) ?? "", row.id],
+       SET status = 'delivered', attempts = $1, response_code = $2,
+           next_retry_at = NULL, delivered_at = NOW()
+       WHERE id = $3`,
+      [attempts, status, delivery.id],
     );
-    logger.info("Webhook delivered", { id: row.id, status: resp.status });
-  } catch (err: any) {
-    const nextAttempts = row.attempts + 1;
-    const failed = nextAttempts >= config.webhook.maxRetries;
-    const nextRetry = failed
-      ? null
-      : new Date(Date.now() + config.webhook.retryBackoff * nextAttempts);
-
+    logger.info("Webhook delivered", { id: delivery.id, status });
+  } catch (error) {
+    const failed = attempts >= maxRetries;
+    const message = (error as Error).message;
     await query(
       `UPDATE webhook_deliveries
-       SET status=$1, attempts=$2, response_code=$3, response_body=$4, next_retry_at=$5
-       WHERE id=$6`,
+       SET status = $1, attempts = $2, response_code = $3, response_body = $4,
+           next_retry_at = $5
+       WHERE id = $6`,
       [
         failed ? "failed" : "retrying",
-        nextAttempts,
-        err.response?.status ?? null,
-        err.message?.slice(0, 500),
-        nextRetry,
-        row.id,
+        attempts,
+        axios.isAxiosError(error) ? (error.response?.status ?? null) : null,
+        message.slice(0, 500),
+        failed ? null : new Date(Date.now() + retryBackoff * attempts),
+        delivery.id,
       ],
     );
     logger.warn("Webhook delivery failed", {
-      id: row.id,
-      attempt: nextAttempts,
-      error: err.message,
+      id: delivery.id,
+      attempt: attempts,
+      error: message,
     });
   }
+}
+
+export async function deliverPendingWebhooks(): Promise<void> {
+  const deliveries = await claimDueDeliveries();
+  await Promise.all(deliveries.map(deliver));
 }
 
 export async function getDeliveryLogs(
@@ -100,7 +137,7 @@ export async function getDeliveryLogs(
 ): Promise<unknown[]> {
   return query(
     `SELECT id, event_type, status, attempts, response_code, delivered_at, created_at
-     FROM webhook_deliveries WHERE app_id=$1 ORDER BY created_at DESC LIMIT $2`,
+     FROM webhook_deliveries WHERE app_id = $1 ORDER BY created_at DESC LIMIT $2`,
     [appId, limit],
   );
 }

@@ -67,7 +67,7 @@ export default function WebhookLogs() {
   const delivered = rows.filter((r) => r.status === "delivered").length;
   const failed = rows.filter((r) => r.status === "failed").length;
   const pending = rows.filter((r) =>
-    ["pending", "retrying"].includes(r.status),
+    ["pending", "retrying", "delivering"].includes(r.status),
   ).length;
 
   return (

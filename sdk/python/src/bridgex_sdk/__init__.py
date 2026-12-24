@@ -32,6 +32,7 @@ Usage:
 import hashlib
 import hmac
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 import requests
 
@@ -65,7 +66,12 @@ def _raise(response: requests.Response) -> None:
         raise BridgeXError(response.text, response.status_code)
 
 
-# ── Sub-clients ───────────────────────────────────────────────────────────────
+def _segment(value: str) -> str:
+    """Encode a value used as one URL path segment."""
+    return quote(value, safe="")
+
+
+# -- Sub-clients ---------------------------------------------------------------
 
 
 class InstitutionsClient:
@@ -78,7 +84,7 @@ class InstitutionsClient:
         return r.json()["institutions"]
 
     def get(self, institution_id: str) -> Dict[str, Any]:
-        r = self._s.get(f"{self._base}/v1/institutions/{institution_id}")
+        r = self._s.get(f"{self._base}/v1/institutions/{_segment(institution_id)}")
         _raise(r)
         return r.json()
 
@@ -117,7 +123,7 @@ class LinkClient:
     def revoke(self, institution_id: str) -> Dict[str, Any]:
         """Revoke an institution link."""
         r = self._s.delete(
-            f"{self._base}/v1/link/{institution_id}",
+            f"{self._base}/v1/link/{_segment(institution_id)}",
             json={"client_id": self._client_id, "client_secret": self._client_secret},
         )
         _raise(r)
@@ -136,9 +142,11 @@ class AccountsClient:
         _raise(r)
         return r.json()["accounts"]
 
-    def get(self, account_id: str, institution_id: str) -> Dict[str, Any]:
+    def get(
+        self, account_id: str, institution_id: Optional[str] = None
+    ) -> Dict[str, Any]:
         r = self._s.get(
-            f"{self._base}/v1/accounts/{account_id}",
+            f"{self._base}/v1/accounts/{_segment(account_id)}",
             params={"institution_id": institution_id},
         )
         _raise(r)
@@ -218,7 +226,7 @@ class WebhooksClient:
         return hmac.compare_digest(expected, signature)
 
 
-# ── Main client ───────────────────────────────────────────────────────────────
+# -- Main client ---------------------------------------------------------------
 
 
 class BridgeXClient:

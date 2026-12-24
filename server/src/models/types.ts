@@ -10,7 +10,8 @@ export interface Institution {
   id: InstitutionId;
   name: string;
   country: string;
-  logo: string;
+  /** Not bundled: bank logos are trademarks. Supply your own. */
+  logo: string | null;
   primaryColor: string;
   oauthSupported: boolean;
 }
