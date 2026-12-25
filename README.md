@@ -1,26 +1,87 @@
 # BridgeX
 
-## Open Banking Connector
+**Open Banking connector for linking institutions and reading financial data.**
 
-Plaid-style Open Banking API Connector built with Node.js, TypeScript, and Express.
-OAuth 2.0 institution linking, normalized accounts/balances/transactions, AES-256-GCM
-token storage, HMAC-signed webhooks, sandbox mode, and a React admin portal.
+BridgeX is a Plaid-style Open Banking API connector built with Node.js,
+TypeScript and Express. It links institutions, returns accounts, balances and
+transactions in one normalized shape, and sends signed webhooks when data
+changes. Sandbox mode works without a real bank.
+
+| Capability          | Details                                                |
+| ------------------- | ------------------------------------------------------ |
+| Institution linking | OAuth 2.0 with exact-match redirect URIs               |
+| Unified data        | Normalized accounts, balances and transactions         |
+| Webhooks            | HMAC-signed events with retries                        |
+| Token storage       | AES-256-GCM encryption                                 |
+| SDKs                | Python and JavaScript                                  |
+| Administration      | React portal for institutions, tokens, webhooks, apps  |
+| Sandbox             | Five mock institutions with stable transaction history |
+
+## Contents
+
+- [Architecture](#architecture)
+- [Quick Start](#quick-start)
+- [Configuration](#configuration)
+- [Security](#security)
+- [API Reference](#api-reference)
+- [Linking and Events](#linking-and-events)
+- [Supported Institutions](#supported-institutions)
+- [SDKs](#sdks)
+- [Administration](#administration)
+- [Rate Limiting](#rate-limiting)
+- [Development](#development)
+- [CI/CD](#cicd)
+- [License](#license)
 
 ---
 
 ## Architecture
 
-| Component   | Port | Responsibility                                           |
-| ----------- | ---- | -------------------------------------------------------- |
-| Express API | 4000 | Linking, unified data endpoints, webhooks, admin         |
-| React admin | 3000 | Institutions, token health, webhook logs, apps           |
-| PostgreSQL  | 5432 | Apps, link sessions, encrypted tokens, deliveries, audit |
-| Redis       | 6379 | Rate limiting                                            |
-| Background  | -    | Webhook delivery, data sync, token refresh and expiry    |
+```mermaid
+flowchart TB
+    subgraph clients["Clients"]
+        admin["<b>Admin dashboard</b><br/>React, port 3000"]
+        yourapp["<b>Your application</b><br/>REST or SDK"]
+    end
+
+    subgraph backing["Storage and institutions"]
+        redis[("<b>Redis</b><br/>rate limits")]
+        pg[("<b>PostgreSQL</b><br/>apps, tokens, events")]
+        banks[["<b>Institution adapters</b><br/>sandbox or live bank"]]
+    end
+
+    api["<b>Express API</b><br/>port 4000"]
+    jobs["<b>Background jobs</b><br/>sync, refresh, delivery"]
+    hook(["Your webhook endpoint"])
+
+    admin --> api
+    yourapp --> api
+
+    api --> redis
+    api --> pg
+    api --> banks
+    jobs --> pg
+    jobs --> banks
+    jobs --> hook
+```
+
+### Components
+
+| Component       | Port | Responsibility                                           |
+| --------------- | ---- | -------------------------------------------------------- |
+| Express API     | 4000 | Linking, unified data endpoints, webhooks, admin         |
+| React admin     | 3000 | Institutions, token health, webhook logs, apps           |
+| PostgreSQL      | 5432 | Apps, link sessions, encrypted tokens, deliveries, audit |
+| Redis           | 6379 | Rate limiting                                            |
+| Background jobs | none | Webhook delivery, data sync, token refresh and expiry    |
+
+The background jobs run inside the API server process.
 
 ---
 
 ## Quick Start
+
+Requires Docker with Compose.
 
 ```bash
 git clone https://github.com/quantsingularity/BridgeX.git
@@ -37,18 +98,136 @@ make up
 | Admin dashboard | http://localhost:3000        |
 | Health check    | http://localhost:4000/health |
 
+| Command       | What it does                          |
+| ------------- | ------------------------------------- |
+| `make up`     | Builds and starts the full stack      |
+| `make ps`     | Shows container status                |
+| `make logs`   | Follows the logs of all services      |
+| `make test`   | Installs and runs the server tests    |
+| `make down`   | Stops the containers                  |
+| `make down-v` | Stops the containers and deletes data |
+
+---
+
+## Configuration
+
+Settings live in `.env`. Defaults come from `.env.example`, except
+`VITE_API_URL`, which comes from `docker-compose.yml`.
+
+### Application
+
+| Variable                  | Default                 | Purpose                                   |
+| ------------------------- | ----------------------- | ----------------------------------------- |
+| `ENCRYPTION_KEY`          | generated by `make up`  | Required, at least 32 characters          |
+| `ADMIN_API_KEY`           | generated by `make up`  | At least 32 characters, empty disables it |
+| `PORT`                    | `4000`                  | API port                                  |
+| `NODE_ENV`                | `development`           | Runtime environment                       |
+| `LOG_LEVEL`               | `info`                  | Logging level                             |
+| `SANDBOX_MODE`            | `true`                  | Reported by `/health` and in the logs     |
+| `OAUTH_CALLBACK_BASE_URL` | `http://localhost:4000` | Public base URL for link callbacks        |
+| `CORS_ORIGINS`            | ports 3000 and 5173     | Browser origins allowed to call the API   |
+| `VITE_API_URL`            | `http://localhost:4000` | API address built into the dashboard      |
+
+Each app's `sandbox_mode` setting, not `SANDBOX_MODE`, decides whether it
+receives mock data.
+
+### Database and cache
+
+| Variable            | Default                       | Purpose                    |
+| ------------------- | ----------------------------- | -------------------------- |
+| `POSTGRES_USER`     | `bridgex`                     | Database user              |
+| `POSTGRES_PASSWORD` | `bridgex_secret`              | Database password          |
+| `POSTGRES_DB`       | `bridgex`                     | Database name              |
+| `DATABASE_URL`      | points at the `postgres` host | Connection used by the API |
+| `REDIS_URL`         | `redis://redis:6379/0`        | Connection used by the API |
+
+### Webhooks and sync
+
+| Variable                   | Default  | Purpose                                      |
+| -------------------------- | -------- | -------------------------------------------- |
+| `WEBHOOK_MAX_RETRIES`      | `3`      | Delivery attempts before giving up           |
+| `WEBHOOK_RETRY_BACKOFF_MS` | `5000`   | Retry delay, times the attempt number        |
+| `WEBHOOK_TIMEOUT_MS`       | `10000`  | Time allowed for a delivery                  |
+| `ALLOW_PRIVATE_WEBHOOKS`   | `false`  | Permit http and private targets (local only) |
+| `SYNC_INTERVAL_MS`         | `300000` | How often each link is checked for new data  |
+
+Rate limit settings are listed under [Rate Limiting](#rate-limiting).
+
+---
+
+## Security
+
+| Area            | Behaviour                                                               |
+| --------------- | ----------------------------------------------------------------------- |
+| Admin API       | Requires `X-Admin-Key`; disabled when `ADMIN_API_KEY` is empty          |
+| Tokens, secrets | Institution tokens and webhook secrets use AES-256-GCM                  |
+| Client secrets  | Only a SHA-256 digest is stored                                         |
+| Webhook targets | https only; private and reserved addresses are blocked at send time too |
+| Live linking    | Requires a registered `LiveInstitutionAdapter` that verifies the code   |
+| Seed app        | `seed.sql` holds public sandbox credentials for local development only  |
+| Network         | Compose keeps PostgreSQL and Redis on localhost, not ports 4000 or 3000 |
+
+Upgrading an existing database: run the files in `infra/postgres/migrations/`
+once, in order.
+
 ---
 
 ## API Reference
 
+All paths are under `/v1`, except `/health`. The full specification is in
+[docs/openapi.yaml](docs/openapi.yaml).
+
 ### Authentication
 
-Data, webhook and app endpoints use HTTP Basic Auth:
+| Access     | How to authenticate                                                                    |
+| ---------- | -------------------------------------------------------------------------------------- |
+| Client     | HTTP Basic Auth (`client_id`, `client_secret`), or `X-Client-Id` and `X-Client-Secret` |
+| Link       | `client_id` and `client_secret` in the JSON body                                       |
+| Admin      | `X-Admin-Key` header                                                                   |
+| Root admin | `X-Admin-Key` holding `ADMIN_API_KEY`                                                  |
 
-- Username: `client_id`
-- Password: `client_secret`
+### Endpoints
 
-Or headers: `X-Client-Id` + `X-Client-Secret`.
+| Method   | Endpoint                         | Access     | Description                  |
+| -------- | -------------------------------- | ---------- | ---------------------------- |
+| `GET`    | `/institutions`                  | None       | List institutions            |
+| `GET`    | `/institutions/{id}`             | None       | Get one institution          |
+| `POST`   | `/link/create`                   | Link       | Start a link session         |
+| `POST`   | `/link/status`                   | None       | Check a session by `state`   |
+| `GET`    | `/link/authorize`                | None       | Browser step to the bank     |
+| `GET`    | `/link/callback`                 | None       | Browser return from the bank |
+| `DELETE` | `/link/{institutionId}`          | Link       | Unlink an institution        |
+| `GET`    | `/accounts`                      | Client     | List accounts                |
+| `GET`    | `/accounts/{accountId}`          | Client     | Get one account              |
+| `GET`    | `/balances`                      | Client     | List balances                |
+| `GET`    | `/transactions`                  | Client     | List transactions            |
+| `POST`   | `/webhooks`                      | Client     | Register the webhook URL     |
+| `GET`    | `/webhooks`                      | Client     | Show the webhook URL         |
+| `DELETE` | `/webhooks`                      | Client     | Remove the webhook           |
+| `GET`    | `/webhooks/deliveries`           | Client     | Delivery log                 |
+| `GET`    | `/apps/me`                       | Client     | Current app details          |
+| `GET`    | `/admin/stats`                   | Admin      | Summary figures              |
+| `GET`    | `/admin/apps`                    | Admin      | List apps                    |
+| `POST`   | `/admin/apps`                    | Admin      | Create an app                |
+| `PATCH`  | `/admin/apps/{id}`               | Admin      | Disable or set redirect URIs |
+| `POST`   | `/admin/apps/{id}/rotate-secret` | Admin      | Replace a client secret      |
+| `GET`    | `/admin/tokens`                  | Admin      | Token health                 |
+| `GET`    | `/admin/webhooks`                | Admin      | Webhook logs                 |
+| `GET`    | `/admin/audit`                   | Admin      | Audit log                    |
+| `GET`    | `/admin/users`                   | Root admin | List named admin keys        |
+| `POST`   | `/admin/users`                   | Root admin | Create a named key           |
+| `DELETE` | `/admin/users/{id}`              | Root admin | Revoke a named key           |
+
+### Query parameters
+
+| Parameter        | Used by                                   | Notes                 |
+| ---------------- | ----------------------------------------- | --------------------- |
+| `institution_id` | `/accounts`, `/balances`, `/transactions` | All linked if omitted |
+| `account_id`     | `/transactions`                           | One account only      |
+| `start_date`     | `/transactions`                           | `YYYY-MM-DD`          |
+| `end_date`       | `/transactions`                           | `YYYY-MM-DD`          |
+| `count`          | `/transactions`                           | 1 to 500, default 100 |
+| `offset`         | `/transactions`                           | Default 0             |
 
 ### Institution Linking (OAuth 2.0)
 
@@ -73,12 +252,12 @@ curl -X POST http://localhost:4000/v1/link/status \
 # Returns: { status: "completed", institution_id: "chase" }
 ```
 
-### Unified Data Endpoints
+### Unified Data
 
 ```bash
 # Get accounts (all institutions or filter by one)
 curl -u sandbox_client_id:sandbox_client_secret \
-  http://localhost:4000/v1/accounts?institution_id=chase
+  "http://localhost:4000/v1/accounts?institution_id=chase"
 
 # Get balances
 curl -u sandbox_client_id:sandbox_client_secret \
@@ -102,7 +281,7 @@ curl -u sandbox_client_id:sandbox_client_secret \
 # The URL must be https and resolve to a public address
 ```
 
-Verify incoming webhook signature:
+Verify the signature of an incoming webhook:
 
 ```python
 # Python
@@ -135,7 +314,36 @@ curl -X POST http://localhost:4000/v1/admin/apps \
 
 ---
 
-## Supported Institutions (5 Mock Adapters)
+## Linking and Events
+
+| Feature       | Behaviour                                                             |
+| ------------- | --------------------------------------------------------------------- |
+| Redirect URIs | Register them on the app; `link/create` accepts only an exact match   |
+| Return trip   | The browser is redirected with `state` and `status` query parameters  |
+| Token refresh | Tokens are renewed five minutes before expiry when the bank allows it |
+| Data sync     | Each link is checked every `SYNC_INTERVAL_MS` (default 5 minutes)     |
+
+| Webhook event      | Sent when                                 |
+| ------------------ | ----------------------------------------- |
+| `account.update`   | An institution is linked                  |
+| `transactions.new` | A sync finds transactions it has not seen |
+| `balance.update`   | A sync finds a changed balance            |
+| `token.expired`    | A token lapses and cannot be refreshed    |
+
+### Sandbox Mode
+
+| Behaviour     | Detail                                                    |
+| ------------- | --------------------------------------------------------- |
+| Linking       | Apps with `sandbox_mode: true` link without a real bank   |
+| Data          | Mock data, available only while the institution is linked |
+| Tokens        | Refresh automatically                                     |
+| Stable values | Account and transaction IDs, dates and amounts            |
+
+---
+
+## Supported Institutions
+
+Five mock adapters are included.
 
 | ID                | Name            | Country |
 | ----------------- | --------------- | ------- |
@@ -149,11 +357,12 @@ curl -X POST http://localhost:4000/v1/admin/apps \
 
 ## SDKs
 
-### Python SDK
+| SDK        | Location         | Install                            |
+| ---------- | ---------------- | ---------------------------------- |
+| Python     | `sdk/python`     | `pip install -e sdk/python`        |
+| JavaScript | `sdk/javascript` | `cd sdk/javascript && npm install` |
 
-```bash
-pip install -e sdk/python
-```
+### Python
 
 ```python
 from bridgex_sdk import BridgeXClient
@@ -179,11 +388,7 @@ for txn in result["transactions"]:
 hook = client.webhooks.register("https://myapp.com/hooks")
 ```
 
-### JavaScript SDK
-
-```bash
-cd sdk/javascript && npm install
-```
+### JavaScript
 
 ```javascript
 const { BridgeXClient } = require("./src");
@@ -203,40 +408,6 @@ async function main() {
 }
 main();
 ```
-
----
-
-## Security
-
-| Area            | Behaviour                                                               |
-| --------------- | ----------------------------------------------------------------------- |
-| Admin API       | Requires `X-Admin-Key`; disabled when `ADMIN_API_KEY` is empty          |
-| Tokens, secrets | Institution tokens and webhook secrets use AES-256-GCM                  |
-| Client secrets  | Only a SHA-256 digest is stored                                         |
-| Webhook targets | https only; private and reserved addresses are blocked at send time too |
-| Live linking    | Requires a registered `LiveInstitutionAdapter` that verifies the code   |
-| Seed app        | `seed.sql` holds public sandbox credentials for local development only  |
-
-Upgrading an existing database: run the files in `infra/postgres/migrations/`
-once, in order.
-
----
-
-## Linking and Events
-
-| Feature       | Behaviour                                                             |
-| ------------- | --------------------------------------------------------------------- |
-| Redirect URIs | Register them on the app; `link/create` accepts only an exact match   |
-| Return trip   | The browser is redirected with `state` and `status` query parameters  |
-| Token refresh | Tokens are renewed five minutes before expiry when the bank allows it |
-| Data sync     | Each link is checked every `SYNC_INTERVAL_MS` (default 5 minutes)     |
-
-| Webhook event      | Sent when                                 |
-| ------------------ | ----------------------------------------- |
-| `account.update`   | An institution is linked                  |
-| `transactions.new` | A sync finds transactions it has not seen |
-| `balance.update`   | A sync finds a changed balance            |
-| `token.expired`    | A token lapses and cannot be refreshed    |
 
 ---
 
@@ -266,15 +437,36 @@ Redis is unreachable, each instance enforces the limits from its own memory.
 | Per IP (`/link` routes)   | 60               | `RATE_LIMIT_MAX_LINK_PER_IP`   |
 | Failed credentials per IP | 20               | `RATE_LIMIT_MAX_AUTH_FAILURES` |
 
-Behind a reverse proxy, set `TRUST_PROXY` to the number of proxies.
+The window length is set by `RATE_LIMIT_WINDOW_MS`. Behind a reverse proxy, set
+`TRUST_PROXY` to the number of proxies.
 
 ---
 
-## Sandbox Mode
+## Development
 
-Apps created with `sandbox_mode: true` link without a real bank and receive mock
-data. Data is available only while the institution is linked; tokens refresh
-automatically. Account and transaction IDs, dates and amounts are stable across days.
+### Project Structure
+
+| Path        | Contents                                  |
+| ----------- | ----------------------------------------- |
+| `server/`   | Express and TypeScript API, with tests    |
+| `frontend/` | React admin dashboard                     |
+| `sdk/`      | Python and JavaScript client libraries    |
+| `infra/`    | Database schema, seed data and migrations |
+| `scripts/`  | Environment setup, smoke and schema tests |
+| `docs/`     | API specification                         |
+
+### Testing
+
+| Command                    | Directory        | Runs                                  |
+| -------------------------- | ---------------- | ------------------------------------- |
+| `npm test`                 | `server`         | Unit tests, including spec accuracy   |
+| `npm run test:integration` | `server`         | API tests (needs disposable services) |
+| `npm test`                 | `frontend`       | Dashboard tests                       |
+| `npm test`                 | `sdk/javascript` | JavaScript SDK tests                  |
+| `python -m unittest`       | `sdk/python`     | Python SDK tests                      |
+
+Requires Node.js 22.22 or later. Integration tests flush Redis and write to the
+database, so never point them at real data.
 
 ---
 
@@ -292,42 +484,6 @@ automatically. Account and transaction IDs, dates and amounts are stable across 
 Require the `CI success` check in branch protection. Published dashboard images
 use the `VITE_API_URL` repository variable, which defaults to
 `http://localhost:4000`.
-
----
-
-## Project Structure
-
-| Path        | Contents                                  |
-| ----------- | ----------------------------------------- |
-| `server/`   | Express and TypeScript API, with tests    |
-| `frontend/` | React admin dashboard                     |
-| `sdk/`      | Python and JavaScript client libraries    |
-| `infra/`    | Database schema, seed data and migrations |
-| `scripts/`  | Environment setup                         |
-| `docs/`     | API specification                         |
-
----
-
-## Testing
-
-| Command                    | Directory        | Runs                                  |
-| -------------------------- | ---------------- | ------------------------------------- |
-| `npm test`                 | `server`         | Unit tests, including spec accuracy   |
-| `npm run test:integration` | `server`         | API tests (needs disposable services) |
-| `npm test`                 | `frontend`       | Dashboard tests                       |
-| `npm test`                 | `sdk/javascript` | JavaScript SDK tests                  |
-| `python -m unittest`       | `sdk/python`     | Python SDK tests                      |
-
-Requires Node.js 22.22 or later. Integration tests flush Redis and write to the
-database, so never point them at real data.
-
----
-
-## Documentation
-
-| Document                          | Contents           |
-| --------------------------------- | ------------------ |
-| [OpenAPI spec](docs/openapi.yaml) | Every API endpoint |
 
 ---
 
