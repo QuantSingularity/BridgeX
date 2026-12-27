@@ -38,31 +38,22 @@ changes. Sandbox mode works without a real bank.
 ## Architecture
 
 ```mermaid
-flowchart TB
-    subgraph clients["Clients"]
-        admin["<b>Admin dashboard</b><br/>React, port 3000"]
-        yourapp["<b>Your application</b><br/>REST or SDK"]
-    end
-
-    subgraph backing["Storage and institutions"]
-        redis[("<b>Redis</b><br/>rate limits")]
-        pg[("<b>PostgreSQL</b><br/>apps, tokens, events")]
-        banks[["<b>Institution adapters</b><br/>sandbox or live bank"]]
-    end
-
-    api["<b>Express API</b><br/>port 4000"]
-    jobs["<b>Background jobs</b><br/>sync, refresh, delivery"]
+flowchart LR
+    admin(["Admin dashboard<br/>React, port 3000"])
+    yourapp(["Your application<br/>REST or SDK"])
+    api["Express API<br/>port 4000"]
+    jobs["Background jobs<br/>sync, refresh, delivery"]
+    redis[("Redis<br/>rate limits")]
+    pg[("PostgreSQL<br/>apps, tokens, events")]
+    banks[["Institution adapters<br/>sandbox or live bank"]]
     hook(["Your webhook endpoint"])
 
-    admin --> api
-    yourapp --> api
+    admin & yourapp --> api
+    api --> redis & pg & banks
+    jobs --> pg & banks & hook
 
-    api --> redis
-    api --> pg
-    api --> banks
-    jobs --> pg
-    jobs --> banks
-    jobs --> hook
+    classDef edge fill:#1f6feb,stroke:#58a6ff,color:#fff
+    class admin,yourapp,hook edge
 ```
 
 ### Components
