@@ -2,7 +2,7 @@ import { Router } from "express";
 import { query, queryOne } from "../db";
 import { handle } from "../errors";
 import type { AuthedRequest } from "../middleware/auth";
-import { getDeliveryLogs } from "../services/webhookService";
+import { cancelDeliveries, getDeliveryLogs } from "../services/webhookService";
 import { encrypt, generateSecret } from "../utils/crypto";
 import { assertSafeWebhookUrl } from "../utils/network";
 import { deliveriesQuery, webhookBody } from "../validation";
@@ -16,6 +16,8 @@ webhooksRouter.post(
     await assertSafeWebhookUrl(url);
 
     const secret = generateSecret(32);
+    // Events left over from before there was anywhere to send them.
+    await cancelDeliveries(req.app_id!, "No webhook was registered", true);
     await query(
       `UPDATE apps SET webhook_url = $1, webhook_secret = $2, updated_at = NOW()
        WHERE id = $3`,
@@ -54,6 +56,7 @@ webhooksRouter.delete(
       `UPDATE apps SET webhook_url = NULL, webhook_secret = NULL WHERE id = $1`,
       [req.app_id],
     );
+    await cancelDeliveries(req.app_id!, "Webhook removed");
     res.status(204).end();
   }),
 );

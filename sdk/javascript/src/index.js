@@ -3,7 +3,7 @@
 /**
  * BridgeX JavaScript SDK
  * ======================
- * npm install bridgex-js
+ * npm install ./sdk/javascript    (from the repository; not published on npm)
  *
  * Requires Node.js 18 or later.
  *

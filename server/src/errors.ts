@@ -46,6 +46,12 @@ export function errorHandler(
     res.status(error.status as number).json({ error: error.message });
     return;
   }
+  // PostgreSQL cannot store a null character in text or JSON.
+  const { code } = error as { code?: string };
+  if (code === "22021" || code === "22P05") {
+    res.status(400).json({ error: "Invalid characters in request" });
+    return;
+  }
   logger.error("Unhandled error", {
     error: error.message,
     stack: error.stack,

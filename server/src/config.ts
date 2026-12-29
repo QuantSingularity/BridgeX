@@ -23,6 +23,34 @@ function encryptionKey(): string {
   return key;
 }
 
+/** Live UK bank connections. Null until both credentials are set. */
+function trueLayer() {
+  const clientId = process.env.TRUELAYER_CLIENT_ID ?? "";
+  const clientSecret = process.env.TRUELAYER_CLIENT_SECRET ?? "";
+  if (!clientId && !clientSecret) return null;
+  if (!clientId || !clientSecret) {
+    throw new Error(
+      "Set both TRUELAYER_CLIENT_ID and TRUELAYER_CLIENT_SECRET, or neither",
+    );
+  }
+  const environment = process.env.TRUELAYER_ENV || "sandbox";
+  if (environment !== "sandbox" && environment !== "live") {
+    throw new Error("TRUELAYER_ENV must be sandbox or live");
+  }
+  // TrueLayer's sandbox offers only its mock bank.
+  const provider = (name: string, live: string) =>
+    process.env[name] || (environment === "live" ? live : "uk-cs-mock");
+  return {
+    clientId,
+    clientSecret,
+    environment: environment as "sandbox" | "live",
+    providers: {
+      barclays: provider("TRUELAYER_PROVIDERS_BARCLAYS", "ob-barclays"),
+      revolut: provider("TRUELAYER_PROVIDERS_REVOLUT", "ob-revolut"),
+    },
+  };
+}
+
 /** Empty means the admin API is disabled. */
 function adminApiKey(): string {
   const key = process.env.ADMIN_API_KEY ?? "";
@@ -48,6 +76,7 @@ export const config = {
   redis: { url: process.env.REDIS_URL || "redis://localhost:6379/0" },
   encryption: { key: encryptionKey() },
   admin: { apiKey: adminApiKey() },
+  trueLayer: trueLayer(),
   oauth: {
     callbackBaseUrl:
       process.env.OAUTH_CALLBACK_BASE_URL || "http://localhost:4000",

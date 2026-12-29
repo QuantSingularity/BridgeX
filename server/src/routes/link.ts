@@ -31,6 +31,7 @@ import {
   institutionId as institutionIdSchema,
   linkStatusBody,
 } from "../validation";
+import { assertSandboxAllowed } from "../middleware/auth";
 
 const SESSION_TTL_MS = 10 * 60 * 1000;
 
@@ -51,6 +52,7 @@ function resultUrl(
 async function requireApp(clientId: string, clientSecret: string) {
   const app = await findAppByCredentials(clientId, clientSecret);
   if (!app) throw new HttpError(401, "Invalid credentials");
+  assertSandboxAllowed(app.sandbox_mode);
   return app;
 }
 

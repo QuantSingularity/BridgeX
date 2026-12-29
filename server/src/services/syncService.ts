@@ -33,6 +33,7 @@ function claimDueLinks(): Promise<Link[]> {
        SELECT t2.id FROM institution_tokens t2
        JOIN apps a2 ON a2.id = t2.app_id
        WHERE t2.status = 'active' AND a2.is_active AND a2.webhook_url IS NOT NULL
+         AND (NOT a2.sandbox_mode OR $2)
          AND (t2.token_expires_at IS NULL OR t2.token_expires_at > NOW())
          AND (t2.next_sync_at IS NULL OR t2.next_sync_at <= NOW())
        ORDER BY t2.next_sync_at NULLS FIRST
@@ -41,7 +42,7 @@ function claimDueLinks(): Promise<Link[]> {
      )
      RETURNING t.id, t.app_id, t.institution_id, t.sync_transaction_ids,
                t.sync_balance_hash, a.sandbox_mode`,
-    [config.sync.intervalMs],
+    [config.sync.intervalMs, config.sandboxMode],
   );
 }
 

@@ -78,10 +78,15 @@ Requires Docker with Compose.
 git clone https://github.com/quantsingularity/BridgeX.git
 cd BridgeX
 make up
+make seed   # demo sandbox app used in the examples below
 ```
 
 `make up` creates `.env` with freshly generated `ENCRYPTION_KEY` and
 `ADMIN_API_KEY` values. The dashboard asks for the admin key on first use.
+
+The demo app's credentials are public, so a new stack does not have it until you
+run `make seed`. The API and dashboard listen on `127.0.0.1` only; set
+`BIND_ADDRESS` to change that, behind TLS.
 
 | Service         | URL                          |
 | --------------- | ---------------------------- |
@@ -92,6 +97,7 @@ make up
 | Command       | What it does                          |
 | ------------- | ------------------------------------- |
 | `make up`     | Builds and starts the full stack      |
+| `make seed`   | Adds the demo sandbox app             |
 | `make ps`     | Shows container status                |
 | `make logs`   | Follows the logs of all services      |
 | `make test`   | Installs and runs the server tests    |
@@ -114,13 +120,32 @@ Settings live in `.env`. Defaults come from `.env.example`, except
 | `PORT`                    | `4000`                  | API port                                  |
 | `NODE_ENV`                | `development`           | Runtime environment                       |
 | `LOG_LEVEL`               | `info`                  | Logging level                             |
-| `SANDBOX_MODE`            | `true`                  | Reported by `/health` and in the logs     |
+| `SANDBOX_MODE`            | `true`                  | `false` turns every sandbox app off       |
+| `BIND_ADDRESS`            | `127.0.0.1`             | Where Compose publishes the API and UI    |
 | `OAUTH_CALLBACK_BASE_URL` | `http://localhost:4000` | Public base URL for link callbacks        |
 | `CORS_ORIGINS`            | ports 3000 and 5173     | Browser origins allowed to call the API   |
 | `VITE_API_URL`            | `http://localhost:4000` | API address built into the dashboard      |
 
-Each app's `sandbox_mode` setting, not `SANDBOX_MODE`, decides whether it
-receives mock data.
+Each app's `sandbox_mode` setting decides whether it receives mock data. With
+`SANDBOX_MODE=false`, sandbox apps are refused and new apps are live ones.
+
+### Live bank connections (TrueLayer)
+
+Live apps can connect Barclays and Revolut through
+[TrueLayer](https://truelayer.com). US banks in the list are sandbox only.
+
+1. Create an application in the TrueLayer console and register
+   `<OAUTH_CALLBACK_BASE_URL>/v1/link/callback` as a redirect URI.
+2. Set `TRUELAYER_CLIENT_ID`, `TRUELAYER_CLIENT_SECRET` and `TRUELAYER_ENV`
+   (`sandbox`, which offers TrueLayer's mock bank, or `live`) and restart.
+3. Create an app with `"sandbox_mode": false` and link `barclays` or `revolut`.
+
+`TRUELAYER_PROVIDERS_BARCLAYS` and `TRUELAYER_PROVIDERS_REVOLUT` override the
+TrueLayer provider IDs. Card accounts appear as `credit` accounts. Without a
+date range, live transactions cover the last 90 days, and pending transactions
+are not marked as pending. The adapter follows TrueLayer's Data API
+documentation and is tested against a stand-in for it, so try it in their
+sandbox before relying on it.
 
 ### Database and cache
 
@@ -154,12 +179,13 @@ Rate limit settings are listed under [Rate Limiting](#rate-limiting).
 | Tokens, secrets | Institution tokens and webhook secrets use AES-256-GCM                  |
 | Client secrets  | Only a SHA-256 digest is stored                                         |
 | Webhook targets | https only; private and reserved addresses are blocked at send time too |
-| Live linking    | Requires a registered `LiveInstitutionAdapter` that verifies the code   |
-| Seed app        | `seed.sql` holds public sandbox credentials for local development only  |
-| Network         | Compose keeps PostgreSQL and Redis on localhost, not ports 4000 or 3000 |
+| Live linking    | TrueLayer, or your own `LiveInstitutionAdapter` that verifies the code  |
+| Seed app        | Public sandbox credentials, added only by `make seed`                   |
+| Network         | Compose publishes every port on localhost unless `BIND_ADDRESS` is set  |
 
 Upgrading an existing database: run the files in `infra/postgres/migrations/`
-once, in order.
+once, in order. A stack created before `make seed` existed still has the demo app;
+deactivate it in the dashboard if the server is not only yours.
 
 ---
 
@@ -320,6 +346,9 @@ curl -X POST http://localhost:4000/v1/admin/apps \
 | `transactions.new` | A sync finds transactions it has not seen |
 | `balance.update`   | A sync finds a changed balance            |
 | `token.expired`    | A token lapses and cannot be refreshed    |
+
+Events are recorded only while a webhook is registered. Removing the webhook
+cancels whatever is still waiting.
 
 ### Sandbox Mode
 

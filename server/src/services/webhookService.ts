@@ -10,7 +10,10 @@ import {
   webhookHttpsAgent,
 } from "../utils/network";
 
+/** Deliveries sent at the same time. */
 const BATCH_SIZE = 20;
+/** One run keeps claiming batches for this long while there is a backlog. */
+const RUN_BUDGET_MS = 30_000;
 const { timeoutMs, maxRetries, retryBackoff } = config.webhook;
 
 interface Delivery {
@@ -27,9 +30,12 @@ export async function queueWebhookEvent(
   event: WebhookEvent,
   run: Query = query,
 ): Promise<void> {
+  // Without a webhook there is nobody to tell, and a backlog would all be sent,
+  // long out of date, when one is registered.
   await run(
     `INSERT INTO webhook_deliveries (app_id, event_type, payload, status)
-     VALUES ($1, $2, $3, 'pending')`,
+     SELECT id, $2, $3::jsonb, 'pending' FROM apps
+     WHERE id = $1 AND webhook_url IS NOT NULL`,
     [appId, event.eventType, JSON.stringify(event)],
   );
 }
@@ -127,8 +133,29 @@ async function deliver(delivery: Delivery): Promise<void> {
 }
 
 export async function deliverPendingWebhooks(): Promise<void> {
-  const deliveries = await claimDueDeliveries();
-  await Promise.all(deliveries.map(deliver));
+  const deadline = Date.now() + RUN_BUDGET_MS;
+  let claimed: number;
+  do {
+    const deliveries = await claimDueDeliveries();
+    claimed = deliveries.length;
+    await Promise.all(deliveries.map(deliver));
+  } while (claimed === BATCH_SIZE && Date.now() < deadline);
+}
+
+/** Gives up on everything still waiting to be sent for an app. */
+export async function cancelDeliveries(
+  appId: string,
+  reason: string,
+  onlyIfUnregistered = false,
+): Promise<void> {
+  await query(
+    `UPDATE webhook_deliveries
+     SET status = 'failed', response_body = $2, next_retry_at = NULL
+     WHERE app_id = $1 AND status IN ('pending', 'retrying', 'delivering')
+       AND (NOT $3 OR EXISTS
+         (SELECT 1 FROM apps WHERE id = $1 AND webhook_url IS NULL))`,
+    [appId, reason, onlyIfUnregistered],
+  );
 }
 
 export async function getDeliveryLogs(
