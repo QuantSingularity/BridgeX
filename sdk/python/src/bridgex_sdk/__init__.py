@@ -1,7 +1,7 @@
 """
 BridgeX Python SDK
 ==================
-pip install bridgex-sdk
+pip install -e sdk/python    (from the repository; not published on PyPI)
 
 Usage:
     from bridgex_sdk import BridgeXClient

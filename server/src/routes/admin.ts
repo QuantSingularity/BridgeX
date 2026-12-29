@@ -1,8 +1,9 @@
 import { randomBytes } from "crypto";
 import { Router } from "express";
+import { config } from "../config";
 import { query } from "../db";
 import { handle, HttpError } from "../errors";
-import type { AuthedRequest } from "../middleware/auth";
+import { assertSandboxAllowed, AuthedRequest } from "../middleware/auth";
 import { listAudit, recordAudit } from "../services/auditService";
 import { generateSecret, hashSecret } from "../utils/crypto";
 import {
@@ -75,6 +76,8 @@ adminRouter.post(
   "/apps",
   handle<AuthedRequest>(async (req, res) => {
     const body = createAppBody.parse(req.body);
+    const sandboxMode = body.sandbox_mode ?? config.sandboxMode;
+    assertSandboxAllowed(sandboxMode);
     const clientId = `bx_${randomBytes(8).toString("hex")}`;
     const clientSecret = generateSecret(24);
 
@@ -87,7 +90,7 @@ adminRouter.post(
         body.name,
         clientId,
         hashSecret(clientSecret),
-        body.sandbox_mode,
+        sandboxMode,
         body.redirect_uris,
       ],
     );
@@ -98,7 +101,7 @@ adminRouter.post(
       action: "app.created",
       resource: app.id,
       ipAddress: req.ip,
-      details: { name: body.name, sandbox_mode: body.sandbox_mode },
+      details: { name: body.name, sandbox_mode: sandboxMode },
     });
 
     res.status(201).json({

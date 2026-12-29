@@ -1,3 +1,4 @@
+import { registerTrueLayer } from "./adapters/truelayer";
 import { app } from "./app";
 import { config } from "./config";
 import { pool } from "./db";
@@ -42,8 +43,16 @@ connectRedis().catch((error: Error) =>
   logger.error("Redis connection failed", { error: error.message }),
 );
 
+if (config.trueLayer) {
+  const institutions = registerTrueLayer(config.trueLayer);
+  logger.info("TrueLayer enabled", {
+    environment: config.trueLayer.environment,
+    institutions,
+  });
+}
+
 const timers = [
-  schedule("Webhook delivery", 30_000, deliverPendingWebhooks),
+  schedule("Webhook delivery", 5_000, deliverPendingWebhooks),
   schedule("Data sync", 30_000, syncLinkedInstitutions),
   // Refresh first, so only tokens that could not be renewed are expired.
   schedule("Token maintenance", 60_000, async () => {

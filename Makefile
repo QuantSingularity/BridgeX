@@ -1,12 +1,13 @@
 # BridgeX - Open Banking Connector
 
-.PHONY: help up down down-v logs test test-server
+.PHONY: help up seed down down-v logs test test-server
 
 help:
 	@echo ""
 	@echo "  BridgeX - Open Banking Connector"
 	@echo "  -----------------------------------------------------"
 	@echo "  make up           Start full stack"
+	@echo "  make seed         Add the demo sandbox app (public credentials)"
 	@echo "  make down         Stop containers"
 	@echo "  make down-v       Stop + wipe volumes"
 	@echo "  make test         Run Jest unit tests"
@@ -25,6 +26,9 @@ up:
 	@echo "  BridgeX is starting..."
 	@echo "  API:       http://localhost:4000"
 	@echo "  Admin UI:  http://localhost:3000"
+
+seed:
+	@./scripts/seed.sh
 
 down:
 	docker compose down

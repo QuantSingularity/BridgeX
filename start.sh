@@ -29,7 +29,7 @@ case "${1:-up}" in
     # the Docker service names.
     while IFS= read -r setting; do
       export "${setting?}"
-    done < <(grep -E '^(ENCRYPTION_KEY|ADMIN_API_KEY|CORS_ORIGINS)=' .env)
+    done < <(grep -E '^(ENCRYPTION_KEY|ADMIN_API_KEY|CORS_ORIGINS|SANDBOX_MODE|TRUELAYER_[A-Z_]*)=' .env)
     (
       cd server
       npm install

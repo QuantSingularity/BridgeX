@@ -50,8 +50,9 @@ export async function completeLink(
      FROM apps a
      WHERE s.state = $1 AND s.status = 'pending' AND s.expires_at > NOW()
        AND a.id = s.app_id AND a.is_active = true
+       AND (NOT a.sandbox_mode OR $2)
      RETURNING s.app_id, s.institution_id, a.sandbox_mode`,
-    [state],
+    [state, config.sandboxMode],
   );
   if (!session) throw new HttpError(400, "Invalid or expired link session");
 

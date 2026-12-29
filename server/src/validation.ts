@@ -64,7 +64,8 @@ export const transactionsQuery = institutionQuery.extend({
 
 export const createAppBody = z.object({
   name: z.string().trim().min(1).max(100),
-  sandbox_mode: z.boolean().default(true),
+  /** Defaults to whether this server allows sandbox apps. */
+  sandbox_mode: z.boolean().optional(),
   redirect_uris: z.array(redirectUri).max(10).default([]),
 });
 export const updateAppBody = z

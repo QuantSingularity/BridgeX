@@ -261,6 +261,8 @@ jobs:
         run: ./scripts/setup-env.sh
       - name: Build and start the stack
         run: docker compose up -d --build --wait --wait-timeout 180
+      - name: Add the demo app
+        run: ./scripts/seed.sh
       - name: Smoke test
         run: ./scripts/smoke-test.sh
       - name: Container logs

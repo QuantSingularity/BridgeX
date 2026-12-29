@@ -13,6 +13,13 @@ export interface AuthedRequest extends Request {
   actor?: string;
 }
 
+/** SANDBOX_MODE=false turns every sandbox app off. */
+export function assertSandboxAllowed(sandboxApp: boolean): void {
+  if (sandboxApp && !config.sandboxMode) {
+    throw new HttpError(403, "Sandbox apps are disabled on this server");
+  }
+}
+
 /** Reads credentials from Basic auth or the X-Client-Id and X-Client-Secret headers. */
 function readCredentials(req: Request): [string, string] | null {
   const header = req.get("authorization");
@@ -34,6 +41,7 @@ export const authenticate = handle<AuthedRequest>(async (req, _res, next) => {
 
   const app = await findAppByCredentials(...credentials);
   if (!app) throw new HttpError(401, "Invalid credentials");
+  assertSandboxAllowed(app.sandbox_mode);
 
   req.app_id = app.id;
   req.client_id = app.client_id;
